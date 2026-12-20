@@ -96,6 +96,8 @@ pub enum EngineMsg {
     Final {
         /// Session-assigned utterance generation.
         gen: u64,
+        /// Whether this final can complete the generation after release.
+        terminal: bool,
         /// Transcribed text.
         text: String,
         /// Engine-reported processing latency in milliseconds, when available.

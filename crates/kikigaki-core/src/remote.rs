@@ -222,6 +222,7 @@ async fn connection_loop(
                                 let now = Instant::now();
                                 if events.send(EngineMsg::Final {
                                     gen: active_gen,
+                                    terminal: final_event.terminal,
                                     text: final_event.text,
                                     engine_latency_ms: final_event.engine_latency_ms,
                                     vad_close_at: now,

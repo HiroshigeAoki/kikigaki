@@ -391,6 +391,7 @@ pub fn run_local_worker(
                     events
                         .send(EngineMsg::Final {
                             gen,
+                            terminal: false,
                             text: segment.text,
                             engine_latency_ms: Some(segment.engine_latency_ms),
                             vad_close_at,
@@ -447,6 +448,7 @@ pub fn run_local_worker(
                 events
                     .send(EngineMsg::Final {
                         gen,
+                        terminal: true,
                         text,
                         engine_latency_ms: Some(
                             asr_end_at.duration_since(vad_close_at).as_secs_f64() * 1_000.0,
@@ -1072,8 +1074,18 @@ mod tests {
     }
 
     fn final_text_and_gen(events: &Receiver<EngineMsg>) -> (u64, String) {
+        let (gen, text, _) = next_final(events);
+        (gen, text)
+    }
+
+    fn next_final(events: &Receiver<EngineMsg>) -> (u64, String, bool) {
         match events.recv().unwrap() {
-            EngineMsg::Final { gen, text, .. } => (gen, text),
+            EngineMsg::Final {
+                gen,
+                text,
+                terminal,
+                ..
+            } => (gen, text, terminal),
             message => panic!("expected final, got {message:?}"),
         }
     }
@@ -1091,10 +1103,10 @@ mod tests {
                 EngineCmd::End { gen: 1, pad_ms: 0 },
             ],
         );
-        assert_eq!(final_text_and_gen(&events), (1, "seg".into()));
-        assert_eq!(final_text_and_gen(&events), (1, "seg".into()));
-        assert_eq!(final_text_and_gen(&events), (1, "seg".into()));
-        assert_eq!(final_text_and_gen(&events), (1, String::new()));
+        for _ in 0..3 {
+            assert_eq!(next_final(&events), (1, "seg".into(), false));
+        }
+        assert_eq!(next_final(&events), (1, String::new(), true));
         assert!(events.try_recv().is_err());
     }
 
@@ -1131,8 +1143,8 @@ mod tests {
                 EngineCmd::End { gen: 1, pad_ms: 0 },
             ],
         );
-        assert_eq!(final_text_and_gen(&events), (1, "seg".into()));
-        assert_eq!(final_text_and_gen(&events), (1, "seg".into()));
+        assert_eq!(next_final(&events), (1, "seg".into(), false));
+        assert_eq!(next_final(&events), (1, "seg".into(), true));
         assert!(events.try_recv().is_err());
     }
 

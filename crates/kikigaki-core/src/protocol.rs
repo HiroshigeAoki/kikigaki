@@ -3,11 +3,13 @@ use serde::Deserialize;
 /// Audio sample rate expected by hayamimi's ingest endpoint.
 pub const SAMPLE_RATE: u32 = 16_000;
 
-/// A final transcription returned by hayamimi.
+/// A final transcription delivered to the session.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Final {
     /// Session generation assigned by the engine adapter.
     pub gen: u64,
+    /// Whether this final can complete the generation after release.
+    pub terminal: bool,
     /// Transcribed text.
     pub text: String,
     /// Detected language code.
@@ -69,6 +71,8 @@ impl Event {
             "partial" => Self::Partial(raw.text),
             "final" => Self::Final(Final {
                 gen: 0,
+                // Hayamimi has no end marker. Its first final while finalizing still ends the session.
+                terminal: true,
                 text: raw.text,
                 lang: raw.lang,
                 engine_latency_ms: raw.latency_ms,
@@ -105,6 +109,7 @@ mod tests {
             e,
             Event::Final(Final {
                 gen: 0,
+                terminal: true,
                 text: "こんにちは。".into(),
                 lang: "ja".into(),
                 engine_latency_ms: Some(98.4),

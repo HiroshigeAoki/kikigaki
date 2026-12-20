@@ -42,8 +42,23 @@ while (($# > 0)); do
 done
 
 preflight_dir=$(mktemp -d)
+exec {preflight_fd}<"$preflight_dir"
+metadata=()
+stage_fd=""
 remote_dir=""
-local_stage=""
+
+# TMPDIR may be the output directory. Pin each directory, check its identity
+# after entering it, and leave anything outside this run's file list alone.
+cleanup_dir() {
+    local dir=$1 fd=$2
+    shift 2
+    (
+        cd -P -- "$dir" && [[ . -ef /dev/fd/$fd ]] && rm -f -- "$@"
+    ) || return 0
+    if [[ "$dir" -ef /dev/fd/$fd ]]; then
+        rmdir -- "$dir" 2>/dev/null || true
+    fi
+}
 
 cleanup() {
     local exit_status=$?
@@ -58,10 +73,10 @@ case "$dir" in
 esac
 REMOTE_CLEANUP
     fi
-    rm -rf -- "$preflight_dir"
-    if [[ -n "$local_stage" ]]; then
-        rm -rf -- "$local_stage"
+    if [[ -n "$stage_fd" ]]; then
+        cleanup_dir "$local_stage" "$stage_fd" "${staged_ids[@]/%/.wav}"
     fi
+    cleanup_dir "$preflight_dir" "$preflight_fd" "${metadata[@]}"
     return "$exit_status"
 }
 trap cleanup EXIT
@@ -74,6 +89,7 @@ for manifest in "$target_manifest" "$negative_manifest"; do
 done
 
 ids_file="$preflight_dir/ids"
+metadata=(ids counts)
 LC_ALL=C awk -F '\t' '
     /^[[:space:]]*$/ || /^#/ { next }
     NF != 4 {
@@ -109,6 +125,7 @@ LC_ALL=C awk -F '\t' '
 ' target_file="$target_manifest" counts_file="$preflight_dir/counts" \
     "$target_manifest" "$negative_manifest" >"$ids_file"
 
+mapfile -t staged_ids <"$ids_file"
 mapfile -t counts <"$preflight_dir/counts"
 target_count=${counts[0]}
 negative_count=${counts[1]}
@@ -166,11 +183,14 @@ for manifest in "$dir/target.tsv" "$dir/negative.tsv"; do
 done
 REMOTE_GENERATE
 
-mkdir -p -- "$(dirname -- "$out_dir")"
-local_stage=$(mktemp -d "${out_dir}.staging.XXXXXX")
+local_stage="$preflight_dir/wavs"
+mkdir -- "$local_stage"
+exec {stage_fd}<"$local_stage"
 scp -o ControlPath=none "$KIKIGAKI_MAC:$remote_dir/*.wav" "$local_stage/"
 
+metadata+=(expected)
 LC_ALL=C sort "$ids_file" >"$preflight_dir/expected"
+metadata+=(actual)
 find "$local_stage" -maxdepth 1 -type f -name '*.wav' -printf '%f\n' \
     | sed 's/\.wav$//' | LC_ALL=C sort >"$preflight_dir/actual"
 
@@ -189,7 +209,30 @@ if [[ -n "$missing" || -n "$extra" ]]; then
 fi
 
 mkdir -p -- "$out_dir"
-find "$out_dir" -maxdepth 1 -type f -name '*.wav' -delete
-mv -- "$local_stage"/*.wav "$out_dir/"
+while IFS= read -r id; do
+    dest="$out_dir/$id.wav"
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        echo "error: refusing to overwrite $dest" >&2
+        exit 1
+    fi
+done < "$ids_file"
+
+# Exclusive creation works across mounts and catches races after preflight.
+# Never roll back by name: another writer may have replaced a published file.
+python3 -I - "$ids_file" "$local_stage" "$out_dir" <<'PUBLISH'
+import shutil
+import sys
+from pathlib import Path
+
+ids, stage, output = map(Path, sys.argv[1:])
+for key in ids.read_text(encoding="ascii").splitlines():
+    name = key + ".wav"
+    dest = output / name
+    try:
+        with open(stage / name, "rb") as src, open(dest, "xb") as dst:
+            shutil.copyfileobj(src, dst)
+    except FileExistsError:
+        sys.exit(f"error: refusing to overwrite {dest}")
+PUBLISH
 
 echo "$target_count target + $negative_count negative WAVs published to $out_dir"

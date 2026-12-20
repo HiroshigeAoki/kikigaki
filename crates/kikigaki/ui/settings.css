@@ -483,6 +483,12 @@ section.group {
   border: 0;
 }
 
+#audioDisclosure {
+  color: var(--ink);
+  font-size: inherit;
+  overflow-wrap: anywhere;
+}
+
 .config-error { min-height: 280px; }
 .config-actions { justify-content: flex-start; }
 .scene-error { padding-left: 2px; }

@@ -75,6 +75,7 @@
 
   const onb = (download, extra = {}) => ({
     microphone: 'authorized', accessibility_trusted: true, models_installed: false,
+    audio_disclosure: '音声はこの Mac 上で認識します。',
     download, consent_copy: '438 MB のダウンロード（インストール後 73 MB）', ...extra,
   });
   const dl = (model, done, total, bytes, totalBytes, failed = false) => ({ model, done, total, bytes, total_bytes: totalBytes, failed });
@@ -106,6 +107,10 @@
     'status-with-detail': snap({ status: { state: 'disconnected', level: 'error', phase: 'failed', message: '音声エンジンを起動できませんでした', detail: MODEL_PATH_ERROR } }),
     'status-recording': snap({ status: { state: 'recording' } }),
     'onb-fresh': snap({ onboarding: { ...onb(null), microphone: 'not_determined', accessibility_trusted: false } }),
+    'onb-remote': snap({ onboarding: onb(null, {
+      microphone: 'not_determined', models_installed: true,
+      audio_disclosure: '音声をこの Mac の外にある音声認識サーバー（speech.example.test）に送信します。',
+    }) }),
     'onb-mic-denied': snap({ onboarding: { ...onb(null), microphone: 'denied', accessibility_trusted: false } }),
     'onb-dl-0': snap({ onboarding: onb(dl('reazonspeech-ja-en-2025-01-17', 0, 3, 0, 0)) }),
     'onb-dl-mid': snap({ onboarding: onb(dl('reazonspeech-ja-en-2025-01-17', 0, 3, 162_000_000, 438_000_000)) }),

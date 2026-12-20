@@ -7,6 +7,6 @@
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSMicrophoneUsageDescription</key>
-  <string>kikigaki transcribes your speech to text while you hold the dictation hotkey. Audio is processed on this Mac and is never uploaded.</string>
+  <string>kikigaki transcribes your speech to text while you hold the dictation hotkey.</string>
 </dict>
 </plist>

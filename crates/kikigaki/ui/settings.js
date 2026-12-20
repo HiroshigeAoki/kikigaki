@@ -208,6 +208,8 @@ function applyDownloadProgress(progress) {
 
 function showOnboarding(state) {
   currentOnboarding = state;
+  document.getElementById('audioDisclosure').textContent =
+    state.audio_disclosure || '音声がこの Mac の外に送信される可能性があります。';
   showScene('scene-onboarding');
   const micDone = state.microphone === 'authorized';
   const micBlocked = state.microphone === 'denied' || state.microphone === 'restricted';

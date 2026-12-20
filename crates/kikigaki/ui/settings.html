@@ -73,10 +73,11 @@
       <div class="scene" id="scene-onboarding" hidden>
         <div class="hero"><h3>kikigaki をはじめる</h3><p>3 つの準備が終わると、ホットキーを押している間の声が文字になります。</p></div>
         <div class="steps">
+          <p id="audioDisclosure" class="note onboarding-note"></p>
           <div class="step" id="stepMic">
             <div class="n" id="stepMicNumber">1</div>
             <div><b>マイクへのアクセス</b><small id="stepMicDetail"></small></div>
-            <button class="btn small primary" id="stepMicButton" type="button">許可する</button>
+            <button class="btn small primary" id="stepMicButton" type="button" aria-describedby="audioDisclosure" disabled>許可する</button>
           </div>
           <div class="step" id="stepAx">
             <div class="n" id="stepAxNumber">2</div>
@@ -92,7 +93,6 @@
             <button class="btn small primary" id="stepModelsButton" type="button">ダウンロード</button>
           </div>
         </div>
-        <p class="note onboarding-note">通信はこのダウンロードのみで、音声は端末の外に出ません。</p>
         <p class="note onboarding-note">Gatekeeper 未署名（not Apple-notarized）のため、初回のみ右クリック › 開く が必要です。</p>
       </div>
 

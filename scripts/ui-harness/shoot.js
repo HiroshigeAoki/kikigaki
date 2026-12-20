@@ -12,6 +12,7 @@
 //
 // Requires playwright-core (PLAYWRIGHT_CORE=<path to module> if it is not resolvable) and an
 // installed Chromium. Open out/harness.html?data=worst in a browser to flip fixtures by hand.
+const assert = require('node:assert/strict');
 const path = require('path');
 const fs = require('fs');
 
@@ -83,6 +84,16 @@ async function shoot(harnessFile) {
       await page.goto(url(`data=${name}`));
       await page.waitForTimeout(150);
       await shot(page, `${scheme}-${name}`);
+      if (name === 'onb-remote') {
+        const disclosure = page.locator('#audioDisclosure');
+        const mic = page.locator('#stepMicButton');
+        assert.ok(await disclosure.isVisible() && await mic.isVisible() && await mic.isEnabled());
+        assert.match(await disclosure.innerText(), /この Mac の外.*speech\.example\.test.*送信/);
+        assert.doesNotMatch(await page.locator('#scene-onboarding').innerText(), /通信はこのダウンロードのみ|音声は端末の外に出ません/);
+        const box = await disclosure.boundingBox();
+        assert.ok(box.y >= 0 && box.y + box.height <= (await mic.boundingBox()).y);
+        await mic.click();
+      }
       if (scheme === 'light' && (name === 'worst' || name === 'demo' || name === 'haas-applied')) await shot(page, `${scheme}-${name}-full`, true);
     }
     if (scheme === 'light') {

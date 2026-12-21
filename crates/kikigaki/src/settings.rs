@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use kikigaki_core::config::{AsrModel, Capabilities, Config, PunctEnabled};
+use kikigaki_core::config::{AsrModel, Capabilities, Config, EngineKind, PunctEnabled};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -27,6 +27,7 @@ pub enum PunctSetting {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SettingsSnapshot {
+    pub engine: EngineKind,
     pub asr_model: AsrModel,
     pub asr_model_applied: AsrModel,
     pub hotkey: String,
@@ -34,6 +35,8 @@ pub struct SettingsSnapshot {
     /// Whether the local punctuator runs; false when the engine punctuates (Haas), even
     /// with punctuation on.
     pub local_punct: bool,
+    /// Local punctuation was enabled at runtime but its files are missing.
+    pub punct_needs_download: bool,
     pub strip_trailing_period: bool,
     pub builtin_replace_dict: bool,
     pub transcript_log: bool,
@@ -41,10 +44,19 @@ pub struct SettingsSnapshot {
     pub paste_method: kikigaki_core::config::PasteMethod,
 }
 
+#[derive(PartialEq)]
+enum PunctReadiness {
+    Startup,
+    Missing,
+    FilesPresent,
+    Loaded,
+}
+
 pub struct SettingsCoordinator {
     path: PathBuf,
     config: Config,
     applied_asr_model: AsrModel,
+    punct_readiness: PunctReadiness,
     capabilities: Capabilities,
     last_written: Option<String>,
 }
@@ -80,6 +92,7 @@ impl SettingsCoordinator {
         Ok(Self {
             path,
             applied_asr_model: config.asr.model,
+            punct_readiness: PunctReadiness::Startup,
             config,
             capabilities,
             last_written: Some(raw),
@@ -87,7 +100,9 @@ impl SettingsCoordinator {
     }
 
     pub fn snapshot(&self) -> SettingsSnapshot {
+        let punct_needs_download = self.punct_readiness == PunctReadiness::Missing;
         SettingsSnapshot {
+            engine: self.config.engine,
             asr_model: self.config.asr.model,
             asr_model_applied: self.applied_asr_model(),
             hotkey: self.config.hotkey.clone(),
@@ -98,17 +113,42 @@ impl SettingsCoordinator {
             } else {
                 PunctSetting::On
             },
-            local_punct: kikigaki_core::config::punct_effective(
-                &self.config,
-                self.capabilities,
-                self.config.engine,
-                self.applied_asr_model(),
-            ),
+            local_punct: self.local_punct_requested() && !punct_needs_download,
+            punct_needs_download,
             strip_trailing_period: self.config.strip_trailing_period,
             builtin_replace_dict: self.config.builtin_replace_dict,
             transcript_log: self.config.transcript_log,
             transcript_dir: self.config.transcript_dir.clone(),
             paste_method: self.config.paste_method,
+        }
+    }
+
+    fn local_punct_requested(&self) -> bool {
+        self.capabilities.punct
+            && kikigaki_core::config::punct_effective(
+                &self.config,
+                self.capabilities,
+                self.config.engine,
+                self.applied_asr_model(),
+            )
+    }
+
+    pub(crate) fn mark_punct_loaded(&mut self) {
+        self.punct_readiness = PunctReadiness::Loaded;
+    }
+
+    pub(crate) fn refresh_pending_punct(&mut self) {
+        if matches!(
+            self.punct_readiness,
+            PunctReadiness::Missing | PunctReadiness::FilesPresent
+        ) {
+            self.punct_readiness = if !self.local_punct_requested() {
+                PunctReadiness::Startup
+            } else if kikigaki_core::postprocess::mojicast_files_present(&self.config.models_dir) {
+                PunctReadiness::FilesPresent
+            } else {
+                PunctReadiness::Missing
+            };
         }
     }
 
@@ -202,7 +242,16 @@ impl SettingsCoordinator {
             code: "write_failed",
             message: format!("設定を保存できませんでした: {error:#}"),
         })?;
+        // Startup handles models requested at launch. Only a later enable can
+        // need a download outside that plan. Keep filesystem IO out of snapshots.
+        if self.config.punct.enabled == PunctEnabled::Off
+            && candidate.punct.enabled == PunctEnabled::On
+            && self.punct_readiness != PunctReadiness::Loaded
+        {
+            self.punct_readiness = PunctReadiness::Missing;
+        }
         self.config = candidate;
+        self.refresh_pending_punct();
         self.last_written = Some(body);
         Ok(self.snapshot())
     }
@@ -788,6 +837,46 @@ mod tests {
         assert!(!on_disk.contains("builtin_replace_dict"));
         assert_eq!(snapshot.builtin_replace_dict, config_value);
         assert_eq!(coordinator.config().builtin_replace_dict, config_value);
+    }
+
+    #[test]
+    fn runtime_punctuation_download_depends_on_running_engine_and_capabilities() {
+        for (engine, model, server_punctuates, punct, needs_download) in [
+            ("local", "haas", false, true, false),
+            ("remote", "reazonspeech", true, true, false),
+            ("remote", "reazonspeech", false, true, true),
+            ("remote", "haas", false, true, true),
+            ("local", "reazonspeech", false, false, false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("config.toml");
+            std::fs::write(&path, format!(
+                "models_dir = {:?}\nengine = \"{engine}\"\n[asr]\nmodel = \"{model}\"\n[remote]\nserver_punctuates = {server_punctuates}\n[punct]\nenabled = false\n",
+                temp.path().join("models")
+            )).unwrap();
+            let mut settings = SettingsCoordinator::load(
+                path,
+                Capabilities {
+                    punct,
+                    remote_engine: true,
+                },
+            )
+            .unwrap();
+            let saved = settings
+                .apply(SettingsPatch {
+                    asr_model: Some(if model == "haas" {
+                        AsrModel::ReazonSpeech
+                    } else {
+                        AsrModel::Haas
+                    }),
+                    punctuation: Some(PunctSetting::On),
+                    ..SettingsPatch::default()
+                })
+                .unwrap();
+            assert!(!saved.local_punct);
+            assert_eq!(saved.punct_needs_download, needs_download);
+            assert_eq!(serde_json::to_value(saved).unwrap()["engine"], engine);
+        }
     }
 
     #[test]

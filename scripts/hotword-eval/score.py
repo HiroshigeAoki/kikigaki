@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import math
 import re
@@ -13,8 +14,11 @@ import tomllib
 import unicodedata
 import unittest
 from collections import Counter
+from contextlib import redirect_stdout
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Sequence
 
 
@@ -320,6 +324,8 @@ def parse_metadata(value: object, path: Path) -> RunMetadata:
         raise ScoringError(f"{path}:1: manifest_sha256 must be an array of strings")
     if not isinstance(record["git_head"], str) or not isinstance(record["model_dir"], str):
         raise ScoringError(f"{path}:1: git_head and model_dir must be strings")
+    if not record["model_dir"].strip():
+        raise ScoringError(f"{path}:1: model_dir must not be blank")
 
     digest = record["hotwords_file_sha256"]
     line_count = record["hotwords_line_count"]
@@ -588,7 +594,8 @@ def format_rate(numerator: int, denominator: int) -> str:
 
 def format_metadata(metadata: RunMetadata) -> str:
     score = "—" if metadata.hotwords_score is None else f"{metadata.hotwords_score:g}"
-    return f"{metadata.condition}; score {score}"
+    model = html.escape(" ".join(metadata.model_dir.splitlines())).replace("|", "&#124;")
+    return f"{metadata.condition}; score {score}; model {model}"
 
 
 def format_markdown(scores: Sequence[RunScore], baseline: RunScore) -> str:
@@ -677,11 +684,19 @@ def validate_and_score(args: argparse.Namespace) -> int:
         raise ScoringError(
             f"results must contain exactly one B metadata header, found {len(baselines)}"
         )
+    baseline = baselines[0]
     all_rows = [*target_rows, *negative_rows]
     baseline_results = validate_bijection(
-        str(baselines[0].path), all_rows, baselines[0].records
+        str(baseline.path), all_rows, baseline.records
     )
     for result_file in result_files:
+        metadata = result_file.metadata
+        if metadata.condition == "D" and metadata.model_dir != baseline.metadata.model_dir:
+            raise ScoringError(
+                f"{result_file.path}:1: D model_dir {metadata.model_dir!r} "
+                f"does not match B model_dir {baseline.metadata.model_dir!r} "
+                f"from {baseline.path}"
+            )
         validate_bijection(str(result_file.path), all_rows, result_file.records)
     scores = [
         score_run(
@@ -694,14 +709,82 @@ def validate_and_score(args: argparse.Namespace) -> int:
         )
         for result_file in result_files
     ]
-    baseline_score = next(
-        score for score in scores if score.result_file is baselines[0]
-    )
+    baseline_score = next(score for score in scores if score.result_file is baseline)
     print(format_markdown(scores, baseline_score))
     return 0
 
 
 class SelfTests(unittest.TestCase):
+    def _score_models(self, *runs: tuple[str, str | None]) -> str:
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            args = argparse.Namespace(
+                dictionary=root / "dictionary.toml",
+                manifest=root / "target.tsv",
+                manifest_negative=root / "negative.tsv",
+                results=[],
+            )
+            args.dictionary.write_text('[[rule]]\nfrom = ["term"]\nto = "Term"\n')
+            args.manifest.write_text("t\tterm\tTerm\tTerm\n")
+            args.manifest_negative.write_text("n\tother\tother\t\n")
+            for index, (condition, model) in enumerate(runs):
+                header = {
+                    "condition": condition,
+                    "hotwords_file_sha256": "hash" if condition == "D" else None,
+                    "hotwords_line_count": 1 if condition == "D" else None,
+                    "hotwords_score": 2 if condition == "D" else None,
+                    "num_threads": 1,
+                    "manifest_sha256": ["manifest-hash"],
+                    "git_head": "012345",
+                }
+                if model is not None:
+                    header["model_dir"] = model
+                target_ms, negative_ms = (3, 4) if condition == "W" else (1, 2)
+                path = root / f"{condition}{index}.jsonl"
+                path.write_text(
+                    json.dumps(header) + "\n"
+                    f'{{"id":"t","ref":"Term","hyp":"term","decode_ms":{target_ms}}}\n'
+                    f'{{"id":"n","ref":"other","hyp":"other","decode_ms":{negative_ms}}}\n'
+                )
+                args.results.append(path)
+            output = StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(validate_and_score(args), 0)
+            return output.getvalue()
+
+    def test_rejects_missing_or_blank_model_dir(self) -> None:
+        for model in (None, "", " \t "):
+            with self.subTest(model=model), self.assertRaisesRegex(
+                ScoringError, "model_dir"
+            ):
+                self._score_models(("B", model))
+
+    def test_rejects_each_d_with_different_model(self) -> None:
+        baseline = ("B", "model-a")
+        mismatch = ("D", "model-b")
+        for name, runs in (
+            ("D0", (mismatch, baseline)),
+            ("D2", (baseline, ("D", "model-a"), mismatch)),
+        ):
+            with self.subTest(name=name), self.assertRaisesRegex(
+                ScoringError, rf"{name}\.jsonl.*model_dir"
+            ):
+                self._score_models(*runs)
+
+    def test_matching_d_and_cross_model_whisper_in_markdown(self) -> None:
+        report = self._score_models(
+            ("B", "model-a"), ("D", "model-a"), ("W", "whisper|x\r\ny")
+        )
+        header, divider, baseline, hotwords, whisper = [
+            line for line in report.splitlines() if line.startswith("|")
+        ]
+        for row in (divider, baseline, hotwords, whisper):
+            self.assertEqual(row.count("|"), header.count("|"))
+        self.assertIn("model-a", baseline)
+        self.assertIn("model-a", hotwords)
+        self.assertIn("whisper&#124;x y", whisper)
+        self.assertIn("| 2.500× (2.950×) |", whisper)
+
     def test_whisper_metadata_without_hotwords_is_accepted(self) -> None:
         metadata = parse_metadata(
             {

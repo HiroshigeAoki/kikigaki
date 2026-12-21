@@ -1513,6 +1513,7 @@ mod tests {
         assert_eq!(
             BootstrapOutcome::NeedsOnboarding(OnboardingState {
                 microphone: "granted",
+                audio_disclosure: String::new(),
                 accessibility_trusted: true,
                 models_installed: true,
                 download: None,
@@ -1964,6 +1965,7 @@ mod tests {
     fn onboarding(models_installed: bool, consent_copy: &str) -> OnboardingState {
         OnboardingState {
             microphone: "authorized",
+            audio_disclosure: String::new(),
             accessibility_trusted: true,
             models_installed,
             download: None,

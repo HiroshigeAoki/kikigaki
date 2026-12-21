@@ -1,5 +1,7 @@
 //! First-launch permission and required-model scanning.
 
+use kikigaki_core::config::{Config, EngineKind};
+
 #[cfg(target_os = "macos")]
 pub fn scan(
     settings: &crate::settings::SettingsCoordinator,
@@ -15,9 +17,45 @@ pub fn scan(
         microphone,
         accessibility_trusted,
         models_installed,
+        audio_disclosure: audio_disclosure(settings.config()),
         download: None,
         consent_copy: consent_copy(startup.required()),
     })
+}
+
+fn audio_disclosure(config: &Config) -> String {
+    if config.engine == EngineKind::Local {
+        return "音声はこの Mac 上で認識します。".into();
+    }
+
+    const UNKNOWN: &str = "音声がこの Mac の外に送信される可能性があります。";
+    let endpoint = &config.remote.ws_url;
+    // URL parsing can promote a path to the host for malformed inputs like ws:///private.
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        return UNKNOWN.into();
+    };
+    if !(scheme.eq_ignore_ascii_case("ws") || scheme.eq_ignore_ascii_case("wss"))
+        || rest.starts_with('/')
+        || rest.contains('\\')
+        || rest.contains(char::is_whitespace)
+    {
+        return UNKNOWN.into();
+    }
+    let Ok(url) = reqwest::Url::parse(endpoint) else {
+        return UNKNOWN.into();
+    };
+    let Some(host) = url.host_str() else {
+        return UNKNOWN.into();
+    };
+    if matches!(host, "localhost" | "localhost.")
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+    {
+        return "音声をこの Mac 上の音声認識サーバーに送信します。".into();
+    }
+    format!("音声をこの Mac の外にある音声認識サーバー（{host}）に送信します。")
 }
 
 fn required_models_installed(
@@ -94,6 +132,42 @@ mod tests {
     use kikigaki_core::models::{ok_marker, Model, MODELS};
 
     use super::*;
+
+    #[test]
+    fn audio_disclosure_uses_only_the_active_engine_and_server_host() {
+        let mut config = Config::default();
+        config.remote.spawn_sidecar = false;
+        config.remote.ws_url =
+            "wss://user:password@speech.example.test:9443/private?token=secret#fragment".into();
+        assert_eq!(audio_disclosure(&config), "音声はこの Mac 上で認識します。");
+
+        config.engine = EngineKind::Remote;
+        assert_eq!(
+            audio_disclosure(&config),
+            "音声をこの Mac の外にある音声認識サーバー（speech.example.test）に送信します。"
+        );
+        let loopback = "音声をこの Mac 上の音声認識サーバーに送信します。";
+        let unknown = "音声がこの Mac の外に送信される可能性があります。";
+        for (endpoint, expected) in [
+            ("ws://localhost:8766/ingest", loopback),
+            ("ws://localhost.:8766/ingest", loopback),
+            (
+                "ws://localhost..:8766/ingest",
+                "音声をこの Mac の外にある音声認識サーバー（localhost..）に送信します。",
+            ),
+            ("ws://127.0.0.2:8766", loopback),
+            ("ws://[::1]:8766", loopback),
+            ("ws://[::ffff:127.0.0.1]:8766/ingest", loopback),
+            ("invalid", unknown),
+            ("ws:///private", unknown),
+            ("ws:/private?next=wss://example.test", unknown),
+            (r"ws://user\name:password@example.test", unknown),
+            ("https://localhost", unknown),
+        ] {
+            config.remote.ws_url = endpoint.into();
+            assert_eq!(audio_disclosure(&config), expected);
+        }
+    }
 
     struct RequiredStartup {
         required: Vec<&'static Model>,

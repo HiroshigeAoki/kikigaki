@@ -27,6 +27,7 @@ pub struct DownloadProgress {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct OnboardingState {
     pub microphone: &'static str,
+    pub audio_disclosure: String,
     pub accessibility_trusted: bool,
     pub models_installed: bool,
     pub download: Option<DownloadProgress>,

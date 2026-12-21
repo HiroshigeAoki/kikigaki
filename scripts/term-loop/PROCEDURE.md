@@ -77,7 +77,7 @@ then start at step 4.
    runs elsewhere, transfer the WAVs into that machine's private `wavs/` directory.
 
 6. Set `MODELS` to the Haas model directory. Transcribe using the checkout's
-   manifest, WAVs, and output flags (Haas support requires the companion change).
+   manifest, WAVs, and output flags.
 
    ```sh
    MODELS=/absolute/path/to/haas-ja-v1.0-onnx-quantized

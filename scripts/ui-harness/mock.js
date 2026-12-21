@@ -146,6 +146,7 @@
   window.__TAURI__ = {
     core: {
       invoke(cmd, args) {
+        if (window.__HARNESS__.invoke) return window.__HARNESS__.invoke(cmd, args);
         if (cmd === 'get_snapshot') return new Promise((r) => setTimeout(() => r(structuredClone(window.__HARNESS__.fixture)), 0));
         if (FAIL) return Promise.reject(LONG_COMMAND_ERROR);
         if (cmd === 'apply_settings' && window.__HARNESS__.failNextSave) {
@@ -172,9 +173,11 @@
         return Promise.resolve(null);
       },
     },
-    event: { listen: async (_, listener) => {
-      window.__HARNESS__.emit = (payload) => listener({ payload });
-      return () => {};
-    } },
+    event: {
+      async listen(_name, handler) {
+        window.__HARNESS__.emit = (payload) => handler({ payload });
+        return () => { delete window.__HARNESS__.emit; };
+      },
+    },
   };
 })();

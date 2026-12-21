@@ -223,6 +223,8 @@ impl Pipeline {
 pub struct ProcessedFinal {
     /// Session generation assigned to the transcription.
     pub gen: u64,
+    /// Whether this final can complete the generation after release.
+    pub terminal: bool,
     /// Pre-replacement transcription text.
     pub raw: String,
     /// Fully processed transcription text.
@@ -279,6 +281,7 @@ impl PostprocessWorker {
                             settings,
                             msg:
                                 EngineMsg::Final {
+                                    terminal,
                                     text,
                                     engine_latency_ms,
                                     vad_close_at,
@@ -292,6 +295,7 @@ impl PostprocessWorker {
                             if result_tx
                                 .send(ProcessedFinal {
                                     gen,
+                                    terminal,
                                     raw: text,
                                     text: processed.text,
                                     postprocess_ms: processed.postprocess_ms,
@@ -384,6 +388,7 @@ impl Drop for PostprocessWorker {
 pub fn to_protocol_final(processed: &ProcessedFinal) -> protocol::Final {
     protocol::Final {
         gen: processed.gen,
+        terminal: processed.terminal,
         text: processed.text.clone(),
         lang: String::new(),
         engine_latency_ms: processed.engine_latency_ms,
@@ -585,6 +590,7 @@ mod tests {
         let vad_close_at = Instant::now();
         EngineMsg::Final {
             gen,
+            terminal: true,
             text: text.into(),
             engine_latency_ms: Some(12.5),
             vad_close_at,
@@ -1276,6 +1282,7 @@ mod tests {
         let vad_close_at = Instant::now();
         let processed = ProcessedFinal {
             gen: 4,
+            terminal: false,
             raw: "raw text".into(),
             text: "done".into(),
             postprocess_ms: 3,
@@ -1288,6 +1295,7 @@ mod tests {
             to_protocol_final(&processed),
             crate::protocol::Final {
                 gen: 4,
+                terminal: false,
                 text: "done".into(),
                 lang: String::new(),
                 engine_latency_ms: Some(10.0),

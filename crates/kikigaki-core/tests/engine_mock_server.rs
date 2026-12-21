@@ -125,13 +125,17 @@ async fn finals_before_and_after_end_keep_the_begin_generation() {
     let sink = engine.sink();
     sink.send(EngineCmd::Begin { gen: 7 }).unwrap();
     sink.send(EngineCmd::Audio(vec![0.0; 320])).unwrap();
-    assert!(matches!(recv(&mut engine), EngineMsg::Final { gen: 7, text, .. } if text == "before"));
+    assert!(
+        matches!(recv(&mut engine), EngineMsg::Final { gen: 7, terminal: true, text, .. } if text == "before")
+    );
     sink.send(EngineCmd::End {
         gen: 7,
         pad_ms: 500,
     })
     .unwrap();
-    assert!(matches!(recv(&mut engine), EngineMsg::Final { gen: 7, text, .. } if text == "after"));
+    assert!(
+        matches!(recv(&mut engine), EngineMsg::Final { gen: 7, terminal: true, text, .. } if text == "after")
+    );
     server.await.unwrap();
     Box::new(engine).shutdown();
 }

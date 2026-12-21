@@ -763,12 +763,6 @@ impl Controller {
         outputs.extend(edge_outputs);
     }
 
-    fn generation_is_in_progress(&self, gen: u64) -> bool {
-        // Segment pastes can drain after release; the end Final still owns this generation.
-        self.active == Some(gen)
-            && matches!(self.session.state(), State::Recording | State::Finalizing)
-    }
-
     fn retire_generation(&mut self, gen: u64) {
         self.retired.insert(gen);
         if self.active == Some(gen) {
@@ -1098,7 +1092,10 @@ impl Controller {
 
     fn execute_outputs(&mut self, outputs: Vec<Output>) {
         let mut pending = VecDeque::from(outputs);
+        let mut records = Vec::new();
         let mut mic_gen = None;
+        // The UI only sees the status after the whole drain.
+        let mut paste_failed = false;
         while let Some(output) = pending.pop_front() {
             self.dirty = true;
             match output {
@@ -1161,16 +1158,18 @@ impl Controller {
                     }
                     let text_len = text.chars().count();
                     let deadline = self.clock.now() + PASTE_TIMEOUT;
-                    match self.paster.paste(text, deadline) {
+                    let completion = match self.paster.paste(text, deadline) {
                         Ok(()) => {
                             tracing::info!(outcome = "ok", text_len, "paste completed");
-                            if !matches!(
-                                &self.status,
-                                Status::Installing(_) | Status::EngineFailed(_)
-                            ) {
+                            if !paste_failed
+                                && !matches!(
+                                    &self.status,
+                                    Status::Installing(_) | Status::EngineFailed(_)
+                                )
+                            {
                                 self.status.clear_transient();
                             }
-                            if let Some((gen, raw, text)) = final_text {
+                            if let Some((_, raw, text)) = final_text {
                                 let at = Utc::now();
                                 crate::transcript::enqueue(
                                     self.settings.config().transcript_log,
@@ -1181,11 +1180,8 @@ impl Controller {
                                     at,
                                 );
                                 self.history.push(raw, text, at);
-                                if !self.generation_is_in_progress(gen) {
-                                    self.retire_generation(gen);
-                                }
                             }
-                            pending.extend(self.session.pasted(self.clock.now()));
+                            self.session.pasted(self.clock.now())
                         }
                         Err(error) => {
                             let outcome = if self.clock.now() > deadline
@@ -1199,6 +1195,7 @@ impl Controller {
                             };
                             tracing::info!(outcome, text_len, "paste completed");
                             tracing::error!(%error, "paste failed");
+                            paste_failed = true;
                             if !matches!(
                                 self.status,
                                 Status::StartupFailed(_) | Status::EngineFailed(_)
@@ -1208,23 +1205,15 @@ impl Controller {
                                     PASTE_FAILED_DETAIL,
                                 ));
                             }
-                            if let Some(gen) =
-                                final_gen.filter(|gen| !self.generation_is_in_progress(*gen))
-                            {
-                                self.retire_generation(gen);
-                            }
-                            pending.extend(self.session.paste_failed(self.clock.now()));
+                            self.session.paste_failed(self.clock.now())
                         }
+                    };
+                    // An empty End can already have a Record queued behind this paste.
+                    for output in completion.into_iter().rev() {
+                        pending.push_front(output);
                     }
                 }
-                Output::Record(mut row) => {
-                    row.ts = metric_timestamp();
-                    row.engine = Some(self.standard_engine.as_str().into());
-                    if !self.generation_is_in_progress(row.gen) {
-                        self.retire_generation(row.gen);
-                    }
-                    append_metric(self.settings.config(), metrics::MetricRow::Utterance(row));
-                }
+                Output::Record(row) => records.push(row),
                 Output::SetState(_) => {}
                 Output::Reconnect => {
                     if self.status.is_startup_failed() {
@@ -1250,8 +1239,18 @@ impl Controller {
                 }
             }
         }
-        // Prune retired generations after the output drain.
-        self.owners.retain(|gen| !self.retired.contains(gen));
+        // Keep synchronous metrics writes out of the gap between successive pastes.
+        for mut row in records {
+            row.ts = metric_timestamp();
+            row.engine = Some(self.standard_engine.as_str().into());
+            append_metric(self.settings.config(), metrics::MetricRow::Utterance(row));
+        }
+        // The terminal final can make the session idle before earlier pastes drain.
+        // Only the generation still in progress needs an owner beyond this turn.
+        if matches!(self.session.state(), State::Idle | State::Disconnected) {
+            self.active = None;
+        }
+        self.owners.retain(|gen| Some(*gen) == self.active);
         self.retired.clear();
     }
 
@@ -2334,7 +2333,11 @@ mod tests {
             gen: u64,
             text: &str,
         ) {
-            h.engine(kind).send(final_message(gen, text));
+            deliver(h, rx, kind, final_message(gen, text));
+        }
+
+        fn deliver(h: &mut LifecycleHarness, rx: &Receiver<()>, kind: EngineKind, msg: EngineMsg) {
+            h.engine(kind).send(msg);
             h.turn();
             rx.recv_timeout(Duration::from_secs(1))
                 .expect("final was not processed");
@@ -2469,6 +2472,118 @@ mod tests {
                 assert_no_submission(&mut h);
             }
 
+            fn assert_delayed_pastes_and_metrics(h: &LifecycleHarness) {
+                assert_eq!(*h.pastes.attempts.lock().unwrap(), ["first", "tail"]);
+                let metrics = rows(h);
+                assert_eq!(metrics.len(), 2);
+                assert_eq!(metrics[0]["chars"], 5);
+                assert_eq!(metrics[1]["chars"], 4);
+                assert!(metrics.iter().all(|row| row["gen"] == 1
+                    && row["release_to_final_ms"].is_number()
+                    && row["final_to_paste_ms"].is_number()
+                    && row["paste_failed"] == false));
+            }
+
+            #[test]
+            fn delayed_segment_after_release_keeps_ownership_until_the_tail() {
+                let (mut h, rx) = ready();
+                utterance(&mut h, HotkeyKey::Standard);
+
+                // The first final comes from a pause during recording, the tail from End.
+                deliver(
+                    &mut h,
+                    &rx,
+                    EngineKind::Local,
+                    marked_final(1, "first", false),
+                );
+                assert_eq!(*h.pastes.attempts.lock().unwrap(), ["first"]);
+                assert_eq!(h.controller.session.state(), State::Finalizing);
+                assert_eq!(h.controller.active, Some(1));
+                assert!(h.controller.owners.contains(&1));
+
+                finish(&mut h, &rx, EngineKind::Local, 1, "tail");
+                assert_delayed_pastes_and_metrics(&h);
+                assert_eq!(h.controller.session.state(), State::Idle);
+                assert!(h.controller.active.is_none());
+                assert!(h.controller.owners.is_empty());
+            }
+
+            fn drain_delayed_segment_and_end(
+                h: &mut LifecycleHarness,
+                rx: &Receiver<()>,
+                tail: &str,
+            ) {
+                utterance(h, HotkeyKey::Standard);
+                h.engine(EngineKind::Local)
+                    .send(marked_final(1, "first", false));
+                h.engine(EngineKind::Local).send(final_message(1, tail));
+                let mut outputs = Vec::new();
+                h.controller.handle_engine_messages(&mut outputs);
+                for _ in 0..2 {
+                    rx.recv_timeout(Duration::from_secs(1)).unwrap();
+                }
+                h.controller.handle_postprocess_events(&mut outputs);
+                h.controller.execute_outputs(outputs);
+            }
+
+            #[test]
+            fn delayed_segment_after_release_and_tail_paste_in_one_drain() {
+                let (mut h, rx) = ready();
+                drain_delayed_segment_and_end(&mut h, &rx, "tail");
+                assert_delayed_pastes_and_metrics(&h);
+                let history = h.controller.history.list();
+                assert_eq!(history.len(), 2);
+                assert_eq!(history[0].text, "tail");
+                assert_eq!(history[1].text, "first");
+                assert_eq!(h.controller.session.state(), State::Idle);
+                assert!(h.controller.active.is_none());
+                assert!(h.controller.owners.is_empty());
+            }
+
+            #[test]
+            fn delayed_segment_failure_is_published_after_tail_success_in_one_drain() {
+                let (mut h, rx) = ready();
+                fail_first_paste(&mut h);
+                let snapshots = SinkState::default();
+                h.controller.sink = Box::new(FakeSink(snapshots.clone()));
+                drain_delayed_segment_and_end(&mut h, &rx, "tail");
+                h.controller.publish_if_changed();
+
+                assert_eq!(*h.pastes.attempts.lock().unwrap(), ["first", "tail"]);
+                let metrics = rows(&h);
+                assert_eq!(metrics.len(), 2);
+                assert_eq!(metrics[0]["chars"], 5);
+                assert_eq!(metrics[0]["paste_failed"], true);
+                assert!(metrics[0]["final_to_paste_ms"].is_null());
+                assert_eq!(metrics[1]["chars"], 4);
+                assert_eq!(metrics[1]["paste_failed"], false);
+                assert!(metrics[1]["final_to_paste_ms"].is_number());
+                let snapshot = snapshots.0.lock().unwrap().last().cloned().unwrap();
+                assert_eq!(snapshot.history.len(), 1);
+                assert_eq!(snapshot.history[0].text, "tail");
+                assert_eq!(snapshot.status.level, "warning");
+                assert_eq!(
+                    snapshot.status.message.as_deref(),
+                    Some(PASTE_FAILED_NOTICE)
+                );
+                assert_eq!(snapshot.status.detail.as_deref(), Some(PASTE_FAILED_DETAIL));
+            }
+
+            #[test]
+            fn delayed_segment_metrics_precede_empty_end_in_one_drain() {
+                let (mut h, rx) = ready();
+                drain_delayed_segment_and_end(&mut h, &rx, "");
+
+                assert_eq!(*h.pastes.attempts.lock().unwrap(), ["first"]);
+                let metrics = rows(&h);
+                assert_eq!(metrics.len(), 2);
+                assert_eq!(metrics[0]["chars"], 5);
+                assert!(metrics[0]["final_to_paste_ms"].is_number());
+                assert_eq!(metrics[1]["chars"], 0);
+                assert!(metrics[1]["final_to_paste_ms"].is_null());
+                assert!(metrics.iter().all(|row| row["paste_failed"] == false));
+            }
+
             #[test]
             fn queued_mid_utterance_pastes_remain_live_if_release_precedes_output_drain() {
                 let (mut h, rx) = ready();
@@ -2499,8 +2614,7 @@ mod tests {
                 assert!(h.controller.active.is_none());
             }
 
-            #[test]
-            fn mid_utterance_paste_failure_does_not_drop_later_segments() {
+            fn fail_first_paste(h: &mut LifecycleHarness) {
                 struct FirstPasteFails {
                     state: Arc<PasteState>,
                     first: AtomicBool,
@@ -2515,12 +2629,17 @@ mod tests {
                         }
                     }
                 }
-                let (mut h, rx) = ready();
-                enable_transcripts(&mut h);
                 h.controller.paster = Box::new(FirstPasteFails {
                     state: Arc::clone(&h.pastes),
                     first: AtomicBool::new(true),
                 });
+            }
+
+            #[test]
+            fn mid_utterance_paste_failure_does_not_drop_later_segments() {
+                let (mut h, rx) = ready();
+                enable_transcripts(&mut h);
+                fail_first_paste(&mut h);
                 edges(&mut h, [HotkeyEdge::Pressed(HotkeyKey::Standard)]);
                 finish(&mut h, &rx, EngineKind::Local, 1, "failed segment");
                 assert_eq!(h.controller.session.state(), State::Recording);
@@ -2810,6 +2929,7 @@ mod tests {
                     h.controller.handle_postprocess_events(&mut outputs);
                 }
                 h.controller.execute_outputs(outputs);
+                assert!(h.controller.owners.is_empty());
                 assert_eq!(
                     *h.pastes.attempts.lock().unwrap(),
                     [expected, expected, expected]
@@ -3150,9 +3270,14 @@ mod tests {
     }
 
     fn final_message(gen: u64, text: &str) -> EngineMsg {
+        marked_final(gen, text, true)
+    }
+
+    fn marked_final(gen: u64, text: &str, terminal: bool) -> EngineMsg {
         let now = Instant::now();
         EngineMsg::Final {
             gen,
+            terminal,
             text: text.into(),
             engine_latency_ms: Some(1.0),
             vad_close_at: now,
@@ -3904,6 +4029,7 @@ mod tests {
         session.handle(
             Input::Engine(Event::Final(kikigaki_core::protocol::Final {
                 gen: 1,
+                terminal: true,
                 text: String::new(),
                 lang: String::new(),
                 engine_latency_ms: None,

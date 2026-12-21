@@ -169,11 +169,8 @@ impl Session {
                     Output::SetState(State::Recording),
                 ]
             }
-            (State::Recording, Input::Engine(Event::Final(final_event))) => {
-                self.handle_final(final_event, now, false)
-            }
-            (State::Finalizing, Input::Engine(Event::Final(final_event))) => {
-                self.handle_final(final_event, now, true)
+            (State::Recording | State::Finalizing, Input::Engine(Event::Final(final_event))) => {
+                self.handle_final(final_event, now)
             }
             (State::Finalizing, Input::Tick)
                 if self.t_release.is_some_and(|release| {
@@ -231,7 +228,7 @@ impl Session {
         vec![Output::Record(pending.row)]
     }
 
-    fn handle_final(&mut self, final_event: Final, now: Instant, to_idle: bool) -> Vec<Output> {
+    fn handle_final(&mut self, final_event: Final, now: Instant) -> Vec<Output> {
         if final_event.gen != self.gen {
             tracing::debug!(
                 received = final_event.gen,
@@ -248,7 +245,7 @@ impl Session {
             self.pending.push_back(PendingRow { row, t_final: now });
             vec![Output::Paste(text)]
         };
-        if to_idle {
+        if self.state == State::Finalizing && final_event.terminal {
             self.state = State::Idle;
             self.t_press = None;
             self.t_release = None;
@@ -342,6 +339,7 @@ mod tests {
     fn final_event_for(gen: u64, text: &str) -> Event {
         Event::Final(Final {
             gen,
+            terminal: true,
             text: text.into(),
             lang: "ja".into(),
             engine_latency_ms: Some(98.4),

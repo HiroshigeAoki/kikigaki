@@ -381,12 +381,7 @@ pub fn run_local_worker(
                 )?;
                 let gen = current.expect("active generation checked above");
                 for segment in segments {
-                    tracing::debug!(
-                        mid_utterance = true,
-                        segments = 1,
-                        text = %segment.text,
-                        "local-engine final"
-                    );
+                    tracing::debug!(mid_utterance = true, segments = 1, "local-engine final");
                     let dropped_chunks = sink.take_dropped();
                     events
                         .send(EngineMsg::Final {
@@ -432,7 +427,6 @@ pub fn run_local_worker(
                 tracing::debug!(
                     mid_utterance = false,
                     segments = segment_count,
-                    %text,
                     "local-engine final"
                 );
                 // Info, not debug: the default filter drops debug, and these numbers are what
@@ -538,7 +532,7 @@ fn drain_and_transcribe(
         let decode_started = Instant::now();
         if let Some(text) = asr.transcribe(&decode_samples) {
             let asr_end_at = Instant::now();
-            tracing::debug!(segment_ms, preroll_ms, onset_pad_ms, %text, "decoded VAD segment");
+            tracing::debug!(segment_ms, preroll_ms, onset_pad_ms, "decoded VAD segment");
             if !text.is_empty() {
                 decoded.push(DecodedSegment {
                     text,
@@ -1146,6 +1140,41 @@ mod tests {
         assert_eq!(next_final(&events), (1, "seg".into(), false));
         assert_eq!(next_final(&events), (1, "seg".into(), true));
         assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn diagnostics_exclude_dictation() {
+        const SENTINEL: &str = "synthetic_dictation_8f2b6d91";
+        struct SentinelRecognizer;
+        impl Recognizer for SentinelRecognizer {
+            fn transcribe(&mut self, _: &[f32]) -> Option<String> {
+                Some(SENTINEL.into())
+            }
+        }
+
+        let (events, diagnostics) = crate::test_support::capture_events(
+            |_| true,
+            || {
+                run_with_fakes(
+                    Box::new(FlushVad {
+                        inner: FakeVad::new(16, Arc::new(AtomicBool::new(false))),
+                    }),
+                    Box::new(SentinelRecognizer),
+                    [
+                        EngineCmd::Begin { gen: 1 },
+                        EngineCmd::Audio(vec![0.5; 16 * 512]),
+                        EngineCmd::End { gen: 1, pad_ms: 0 },
+                    ],
+                )
+            },
+        );
+
+        assert_eq!(next_final(&events), (1, SENTINEL.into(), false));
+        assert_eq!(next_final(&events), (1, SENTINEL.into(), true));
+        assert_eq!(diagnostics.matches("decoded VAD segment").count(), 2);
+        assert!(diagnostics.contains("mid_utterance=true"));
+        assert!(diagnostics.contains("mid_utterance=false"));
+        assert!(!diagnostics.contains(SENTINEL), "{diagnostics}");
     }
 
     #[test]

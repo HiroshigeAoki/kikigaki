@@ -8,6 +8,14 @@ use std::sync::{Arc, Mutex};
 /// line renders every field of its event (including `message`), so callers can assert on either
 /// the message text or structured fields attached with `tracing::warn!(field = value, "...")`.
 pub(crate) fn capture_warnings<T>(run: impl FnOnce() -> T) -> (T, String) {
+    capture_events(|level| level == tracing::Level::WARN, run)
+}
+
+/// Captures all fields of matching events on the calling thread.
+pub(crate) fn capture_events<T>(
+    enabled: fn(tracing::Level) -> bool,
+    run: impl FnOnce() -> T,
+) -> (T, String) {
     // Two keepalive dispatchers make has_just_one false before the first capture registers.
     // Otherwise JustOne can register a callsite against another thread's NoSubscriber
     // and overwrite the capture's interest; multiple dispatchers consult every capture.
@@ -19,17 +27,23 @@ pub(crate) fn capture_warnings<T>(run: impl FnOnce() -> T) -> (T, String) {
     });
 
     let messages = Arc::new(Mutex::new(Vec::new()));
-    let subscriber = WarningSubscriber(Arc::clone(&messages));
+    let subscriber = CaptureSubscriber {
+        enabled,
+        messages: Arc::clone(&messages),
+    };
     let result = tracing::subscriber::with_default(subscriber, run);
     let output = messages.lock().unwrap().join("\n");
     (result, output)
 }
 
-struct WarningSubscriber(Arc<Mutex<Vec<String>>>);
+struct CaptureSubscriber {
+    enabled: fn(tracing::Level) -> bool,
+    messages: Arc<Mutex<Vec<String>>>,
+}
 
-impl tracing::Subscriber for WarningSubscriber {
+impl tracing::Subscriber for CaptureSubscriber {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        *metadata.level() == tracing::Level::WARN
+        (self.enabled)(*metadata.level())
     }
 
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
@@ -49,7 +63,7 @@ impl tracing::Subscriber for WarningSubscriber {
         }
         let mut visitor = Visitor(String::new());
         event.record(&mut visitor);
-        self.0.lock().unwrap().push(visitor.0);
+        self.messages.lock().unwrap().push(visitor.0);
     }
 
     fn enter(&self, _: &tracing::span::Id) {}

@@ -25,6 +25,15 @@ BUNDLE_ID="dev.aoki.kikigaki"
 PRODUCT_NAME="kikigaki"
 KEYCHAIN="$HOME/Library/Keychains/kikigaki.keychain-db"
 
+# Require a native toolchain and override any build.target in Cargo config below.
+RELEASE_HOST=aarch64-apple-darwin
+RUST_HOST=$(rustc -vV | awk '/^host: / {print $2}')
+if [[ "$RUST_HOST" != "$RELEASE_HOST" || "${CARGO_BUILD_TARGET:-$RELEASE_HOST}" != "$RELEASE_HOST" ]]; then
+  echo "release-mac: native $RELEASE_HOST required (rustc host: $RUST_HOST, CARGO_BUILD_TARGET: ${CARGO_BUILD_TARGET:-unset})" >&2
+  exit 1
+fi
+unset CARGO_BUILD_TARGET
+
 "$ROOT/scripts/fetch-onnxruntime.sh"
 
 if [[ -n "${KIKIGAKI_KEYCHAIN_PASSWORD:-}" ]]; then
@@ -54,28 +63,60 @@ fi
 # `--bundles app` only: tauri's DMG bundler (a create-dmg fork) drives Finder through AppleScript to
 # lay out the volume window, which times out from a non-GUI session (ssh: "AppleEvent timed out
 # (-1712)"). The DMG is built below with hdiutil instead, which needs no GUI and is deterministic.
-cargo tauri build --bundles app --config "$SIGN_CFG" -- --locked --no-default-features --features punct
+cargo tauri build --target "$RELEASE_HOST" --bundles app --config "$SIGN_CFG" -- --locked --no-default-features --features punct
 
 TARGET_DIR=$(cargo metadata --format-version=1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
-APP_DIR="$TARGET_DIR/release/bundle/macos"
+APP_DIR="$TARGET_DIR/$RELEASE_HOST/release/bundle/macos"
 DMG_DIR="$TARGET_DIR/release/bundle/dmg"
 APP="$APP_DIR/${PRODUCT_NAME}.app"
-FINAL_DMG="$DMG_DIR/kikigaki-${VERSION}-macos-arm64.dmg"
+DMG_NAME="kikigaki-${VERSION}-macos-arm64.dmg"
+FINAL_DMG="$DMG_DIR/$DMG_NAME"
 
 if [[ ! -d "$APP" ]]; then
   echo "release-mac: $APP not found" >&2
   exit 1
 fi
-if [[ -e "$FINAL_DMG" ]]; then
-  echo "release-mac: $FINAL_DMG already exists; refusing to overwrite a prior release artifact" >&2
-  exit 1
-fi
+for artifact in "$FINAL_DMG" "$FINAL_DMG.sha256"; do
+  if [[ -e "$artifact" || -L "$artifact" ]]; then
+    echo "release-mac: $artifact already exists; refusing to overwrite a prior release artifact" >&2
+    exit 1
+  fi
+done
 
-LIST_DIR=$(mktemp -d)
-trap 'rm -rf -- "$LIST_DIR"' EXIT
+mkdir -p "$DMG_DIR"
+WORK_DIR=$(mktemp -d "$DMG_DIR/.release.XXXXXX")
+MOUNT=""
+remove_unused_mountpoint() {
+  # A failed attach can leave an empty directory or remove it. Refuse to
+  # recurse into staging if the mount is present or its state is uncertain.
+  python3 - "$1" <<'PY'
+import os
+import sys
+
+path = sys.argv[1]
+if os.path.ismount(path):
+    sys.exit(1)
+try:
+    os.rmdir(path)
+except FileNotFoundError:
+    pass
+except OSError:
+    sys.exit(1)
+PY
+}
+cleanup() {
+  # Forcing is safe: the image is mounted read-only.
+  if [[ -n "$MOUNT" ]] && ! hdiutil detach -quiet "$MOUNT" \
+    && ! hdiutil detach -quiet -force "$MOUNT" && ! remove_unused_mountpoint "$MOUNT"; then
+    echo "release-mac: could not detach $MOUNT; leaving $WORK_DIR intact" >&2
+    return
+  fi
+  rm -rf -- "$WORK_DIR"
+}
+trap cleanup EXIT
 
 # Enumerate every regular file and classify it with `file`, not an executable-bit proxy.
-if ! find "$APP/Contents" -type f -print0 > "$LIST_DIR/all-files"; then
+if ! find "$APP/Contents" -type f -print0 > "$WORK_DIR/all-files"; then
   echo "release-mac: failed to enumerate files under $APP/Contents" >&2
   exit 1
 fi
@@ -85,7 +126,7 @@ while IFS= read -r -d '' f; do
   if [[ "$kind" == *"Mach-O"* ]]; then
     MACHOS+=("$f")
   fi
-done < "$LIST_DIR/all-files"
+done < "$WORK_DIR/all-files"
 if [[ ${#MACHOS[@]} -eq 0 ]]; then
   echo "release-mac: no Mach-O files found under $APP/Contents — classification is broken" >&2
   exit 1
@@ -105,6 +146,12 @@ for required in "$MAIN_EXE" "$ORT"; do
     exit 1
   fi
 done
+for macho in "${MACHOS[@]}"; do
+  if ! lipo "$macho" -verify_arch arm64; then
+    echo "release-mac: could not verify arm64 slice in $macho" >&2
+    exit 1
+  fi
+done
 
 echo "== ONNX Runtime hash gate =="
 # fetch-onnxruntime.sh verified the staged vendor copy against the pinned upstream sha256. Tauri
@@ -116,11 +163,11 @@ if [[ "$VENDOR_SHA256" != "18e1f2535084522445927f21ccb4f903b093b47911045750e56b6
   echo "release-mac: staged vendor libonnxruntime.dylib sha256 mismatch" >&2
   exit 1
 fi
-cp "$VENDOR_ORT" "$LIST_DIR/ort-vendor.dylib"
-cp "$ORT" "$LIST_DIR/ort-bundled.dylib"
-codesign --remove-signature "$LIST_DIR/ort-vendor.dylib"
-codesign --remove-signature "$LIST_DIR/ort-bundled.dylib"
-if ! cmp -s "$LIST_DIR/ort-vendor.dylib" "$LIST_DIR/ort-bundled.dylib"; then
+cp "$VENDOR_ORT" "$WORK_DIR/ort-vendor.dylib"
+cp "$ORT" "$WORK_DIR/ort-bundled.dylib"
+codesign --remove-signature "$WORK_DIR/ort-vendor.dylib"
+codesign --remove-signature "$WORK_DIR/ort-bundled.dylib"
+if ! cmp -s "$WORK_DIR/ort-vendor.dylib" "$WORK_DIR/ort-bundled.dylib"; then
   echo "release-mac: bundled libonnxruntime.dylib differs from the verified vendor copy beyond its signature" >&2
   exit 1
 fi
@@ -148,8 +195,11 @@ for macho in "${MACHOS[@]}"; do
   fi
   otool_out=$(otool -L "$macho" 2>&1) || { echo "release-mac: otool -L failed on $macho: $otool_out" >&2; exit 1; }
   while IFS= read -r line; do
+    if [[ "$line" == "$macho:" ]]; then
+      continue
+    fi
     lib=$(awk '{print $1}' <<<"$line")
-    if [[ -z "$lib" || "$lib" == "$macho:" ]]; then
+    if [[ -z "$lib" ]]; then
       continue
     fi
     if [[ $skip_own_install_name -eq 1 ]]; then
@@ -169,7 +219,7 @@ done
 
 echo "== No executable files under models/ =="
 if [[ -d "$APP/Contents/Resources" ]]; then
-  if ! find "$APP/Contents/Resources" -path '*/models/*' -type f -print0 > "$LIST_DIR/model-files"; then
+  if ! find "$APP/Contents/Resources" -path '*/models/*' -type f -print0 > "$WORK_DIR/model-files"; then
     echo "release-mac: failed to enumerate bundled model files" >&2
     exit 1
   fi
@@ -179,7 +229,7 @@ if [[ -d "$APP/Contents/Resources" ]]; then
       echo "release-mac: executable Mach-O found under a models directory: $f" >&2
       exit 1
     fi
-  done < "$LIST_DIR/model-files"
+  done < "$WORK_DIR/model-files"
 fi
 
 echo "== macOS version gates =="
@@ -273,22 +323,53 @@ for required in \
 done
 
 echo "== DMG =="
-mkdir -p "$DMG_DIR"
-STAGE="$LIST_DIR/dmg-root"
+STAGE="$WORK_DIR/dmg-root"
+TEMP_DMG="$WORK_DIR/$DMG_NAME"
 mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
-hdiutil create -quiet -volname "$PRODUCT_NAME" -srcfolder "$STAGE" -fs HFS+ -format UDZO -ov "$FINAL_DMG"
-hdiutil verify -quiet "$FINAL_DMG"
+hdiutil create -quiet -volname "$PRODUCT_NAME" -srcfolder "$STAGE" -fs HFS+ -format UDZO "$TEMP_DMG"
+hdiutil verify -quiet "$TEMP_DMG"
 # The copy inside the image must still carry the exact signature that passed the gates above.
-MOUNT="$LIST_DIR/mnt"
-mkdir -p "$MOUNT"
-hdiutil attach -quiet -nobrowse -readonly -mountpoint "$MOUNT" "$FINAL_DMG"
+mkdir "$WORK_DIR/mnt"
+# Arm cleanup before attach in case it fails after mounting.
+MOUNT="$WORK_DIR/mnt"
+hdiutil attach -quiet -nobrowse -readonly -mountpoint "$MOUNT" "$TEMP_DMG"
 if [[ ! -d "$MOUNT/${PRODUCT_NAME}.app" ]]; then
-  echo "release-mac: ${PRODUCT_NAME}.app is missing inside $FINAL_DMG" >&2
+  echo "release-mac: ${PRODUCT_NAME}.app is missing inside $TEMP_DMG" >&2
   exit 1
 fi
 codesign --verify --deep --strict "$MOUNT/${PRODUCT_NAME}.app"
 hdiutil detach -quiet "$MOUNT"
-shasum -a 256 "$FINAL_DMG" | tee "$FINAL_DMG.sha256"
+MOUNT=""
+
+# Record only the final basename so shasum -c also works after download.
+# No subshell: macOS Bash 3.2 does not apply set -e to a failing one.
+cd "$WORK_DIR"
+shasum -a 256 "$DMG_NAME" > "$DMG_NAME.sha256"
+cat "$DMG_NAME.sha256"
+cd "$ROOT"
+# Hard links create each name exclusively, even if a competing release passed preflight.
+# Publish the DMG last so its presence signals that the checksum is ready.
+python3 - "$TEMP_DMG" "$FINAL_DMG" <<'PY'
+import os
+import signal
+import sys
+
+# An interruption between the two links would leave a checksum without its image.
+signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGINT, signal.SIGTERM})
+source, dest = sys.argv[1:]
+checksum = dest + ".sha256"
+try:
+    os.link(source + ".sha256", checksum)
+    published = os.lstat(checksum)
+    try:
+        os.link(source, dest)
+    except OSError:
+        if os.path.samestat(published, os.lstat(checksum)):
+            os.unlink(checksum)
+        raise
+except FileExistsError as error:
+    sys.exit(f"release-mac: refusing to overwrite {error.filename2}")
+PY
 echo "release-mac: $FINAL_DMG ready"

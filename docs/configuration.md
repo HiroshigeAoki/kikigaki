@@ -66,7 +66,7 @@ server_punctuates = true
 
 `~/.config/kikigaki/replace.toml` の書き方は [README](../README.md#置換辞書) を参照。
 
-`builtin_replace_dict` は真偽値で、既定値は `false`。精査済みのOSSソースから構築してバイナリに同梱した、カタカナ語→英語の内蔵置換辞書を有効にする。`replace.toml` のユーザー定義ルールと学習済みの修正は、内蔵辞書より優先される。
+`builtin_replace_dict` は真偽値で、既定値は `false`。精査済みのOSSソースから構築してバイナリに同梱した、カタカナ語→英語の内蔵置換辞書を有効にする。`replace.toml` のユーザー定義ルールは、内蔵辞書より優先される。
 
 `asr.hotwords_score` は、内蔵辞書を有効化した際に適用される、登録語の認識を促す強さで、既定値は `3.0`。変更はkikigakiの再起動後に反映される。`asr.decoding_method = "greedy_search"` と内蔵辞書を同時に有効にした場合、ホットワードによる認識バイアスは利用できない。ログに警告を出し、認識はバイアスなしのベースライン相当で続行する。置換辞書は引き続き適用される。
 
@@ -77,3 +77,39 @@ server_punctuates = true
 動作だけを元に戻す場合は、`builtin_replace_dict = false` に設定するか、設定画面のトグルをオフにする。古いkikigakiバイナリへダウングレードする場合は、`builtin_replace_dict`、`asr.hotwords_score`、`asr.model`、`asr.haas_hotwords_score` の行を削除すること。古い版は未知の項目を拒否するため、未対応の行を残したままダウングレードすると起動できない。
 
 メンテナ向け: 生成する `bpe.vocab` のSHA-256固定値は、`ASR_MODEL_ID` が示すモデルの `tokens.txt` に対応している。ASRモデルを更新するときは固定値を更新し、ホットワード評価ハーネスを再実行すること。
+
+## learned.tomlからの移行
+
+`learned.toml`(設定項目 `learned_file`、既定値は `~/.config/kikigaki/learned.toml`)の置換ルールは使わない。個人の辞書は `replace.toml` だけである。`learned.toml` が残っていると、起動後に警告を表示する。アプリは `learned.toml` を書き換えることも削除することもない。次の手順でルールを移す。
+
+1. `learned.toml` の `[[rule]]` をすべて `replace.toml` へコピーする
+2. コピーしたルールには `from` と `to` だけを残し、`id` などほかの行を削除する。`replace.toml` は不明な項目があると、ファイル全体が無効になる。`whole_word` は `learned.toml` では無視されていたため、残すと置換される範囲が変わる
+3. 同じ `from` の文字列が両方のファイルにある場合は、これまで優先されていた `learned.toml` のルールを残し、もとからあった `replace.toml` のルールの `from` からその文字列を削除する。`from` が空になるルールは、ルールごと削除する。同じ文字列が複数のルールにあると、ファイル全体が無効になる
+4. `learned.toml` の名前を変え(例: `learned.toml.bak`)、kikigakiを再起動する
+
+移行前の例を示す。
+
+```toml
+# replace.toml
+[[rule]]
+from = ["クバネティス", "クーバネティス"]
+to = "Kubernetes"
+
+# learned.toml
+[[rule]]
+id = 1
+from = ["クーバネティス"]
+to = "k8s"
+```
+
+移行後の `replace.toml` は次のとおり。
+
+```toml
+[[rule]]
+from = ["クバネティス"]
+to = "Kubernetes"
+
+[[rule]]
+from = ["クーバネティス"]
+to = "k8s"
+```

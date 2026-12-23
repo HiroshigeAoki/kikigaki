@@ -15,7 +15,6 @@ use kikigaki_core::session::{Input, Output, Session, SessionConfig, State};
 use kikigaki_core::startup::StartupEvent;
 
 use crate::history::History;
-use crate::learned::Learned;
 use crate::settings::{SettingsCoordinator, SettingsPatch};
 use crate::status::{
     AutostartState, BootstrapError, DownloadProgress, OnboardingState, Status, UiError, UiSnapshot,
@@ -94,7 +93,6 @@ pub trait MicPort: Send {
 pub trait PostprocessFactory: Send {
     fn build(
         &self,
-        learned: std::sync::Arc<kikigaki_core::replace::Rules>,
         builtin_enabled: bool,
         load_punctuator: bool,
         waker: Option<Waker>,
@@ -424,6 +422,8 @@ fn run(
 }
 
 const PASTE_FAILED_NOTICE: &str = "文字を貼り付けられません";
+const LEARNED_RETIRED_NOTICE: &str = "learned.tomlの置換ルールは使われていません";
+const LEARNED_RETIRED_DETAIL: &str = "ルールをreplace.tomlへ移し、learned.tomlの名前を変えてからkikigakiを再起動してください。手順は設定リファレンス（docs/configuration.md）の「learned.tomlからの移行」にあります。";
 const PASTE_FAILED_DETAIL: &str =
     "システム設定 › プライバシーとセキュリティ › アクセシビリティ で kikigaki を許可してください";
 
@@ -444,7 +444,8 @@ struct Controller {
     paster: Box<dyn Paster>,
     clock: Box<dyn Clock>,
     history: History,
-    learned: Learned,
+    /// Set at startup while the retired learned-rules file still exists.
+    learned_notice: Option<crate::status::StatusText>,
     status: Status,
     onboarding: Option<OnboardingState>,
     bootstrap_error: Option<BootstrapError>,
@@ -496,7 +497,6 @@ impl Controller {
         });
         let hotwords_enabled = settings.config().builtin_replace_dict;
         let standard_engine = settings.config().engine;
-        let learned_path = settings.config().learned_file.clone();
         let (onboarding, bootstrap_error, auto_start) = match bootstrap {
             BootstrapOutcome::ReadyToStart => {
                 tracing::info!(outcome = "ready_to_start", "bootstrap outcome applied");
@@ -515,16 +515,11 @@ impl Controller {
                 (None, Some(error), false)
             }
         };
-        let (learned, initial_status) = match Learned::load(learned_path.clone()) {
-            Ok(learned) => (learned, Status::Ok),
-            Err(_error) => {
-                tracing::warn!("failed to load learned rules");
-                (
-                    Learned::empty(learned_path),
-                    Status::Warning("学習済みの置き換えを読み込めませんでした".into()),
-                )
-            }
-        };
+        // Existence only: the file is never opened, written, renamed or deleted.
+        let learned_notice = settings.config().learned_file.exists().then(|| {
+            tracing::warn!("the retired learned-rules file exists; its rules are not applied");
+            crate::status::StatusText::new(LEARNED_RETIRED_NOTICE, LEARNED_RETIRED_DETAIL)
+        });
         let supervisor_factory = Arc::clone(&engine_factory);
         let supervisor =
             EngineSupervisor::new(Box::new(move || supervisor_factory.build(standard_engine)))
@@ -546,8 +541,8 @@ impl Controller {
             paster,
             clock,
             history: History::default(),
-            learned,
-            status: initial_status,
+            learned_notice,
+            status: Status::Ok,
             onboarding,
             bootstrap_error,
             download_in_flight: false,
@@ -941,7 +936,6 @@ impl Controller {
                     if self.postprocess.is_none() {
                         let settings = self.settings.snapshot();
                         match self.postprocess_factory.build(
-                            self.learned.as_core_rules(),
                             settings.builtin_replace_dict,
                             !self.settings.config().engine_punctuates(
                                 self.standard_engine,
@@ -1312,10 +1306,16 @@ impl Controller {
         if self.status.message() == Some(PASTE_FAILED_NOTICE) {
             return self.status.clone();
         }
-        self.postprocess_degraded.as_ref().map_or_else(
-            || self.status.clone(),
-            |message| Status::Warning(message.clone().into()),
-        )
+        if let Some(message) = &self.postprocess_degraded {
+            return Status::Warning(message.clone().into());
+        }
+        match (&self.status, &self.learned_notice) {
+            // Only while idle, so the startup and recording states stay visible.
+            (Status::Ok, Some(notice)) if self.session.state() == State::Idle => {
+                Status::Warning(notice.clone())
+            }
+            _ => self.status.clone(),
+        }
     }
 
     fn publish_if_changed(&mut self) {
@@ -1805,7 +1805,6 @@ mod tests {
     impl PostprocessFactory for FakePostprocessFactory {
         fn build(
             &self,
-            learned: Arc<kikigaki_core::replace::Rules>,
             builtin_enabled: bool,
             load_punctuator: bool,
             waker: Option<Waker>,
@@ -1822,7 +1821,6 @@ mod tests {
                     kikigaki_core::postprocess::PostprocessSettings::default(),
                     Arc::clone(&self.builtin),
                     builtin_enabled,
-                    learned,
                 ),
                 waker,
             ))
@@ -2169,7 +2167,13 @@ mod tests {
 
     impl LifecycleHarness {
         fn new() -> Self {
+            Self::new_after(|_| {})
+        }
+
+        /// Runs `setup` on the config directory before the controller is constructed.
+        fn new_after(setup: impl FnOnce(&std::path::Path)) -> Self {
             let temp = tempfile::tempdir().unwrap();
+            setup(temp.path());
             let path = temp.path().join("config.toml");
             let replace_file = temp.path().join("replace.toml");
             std::fs::write(&replace_file, "").unwrap();
@@ -2303,7 +2307,10 @@ mod tests {
         }
 
         fn ready() -> (LifecycleHarness, Receiver<()>) {
-            let mut h = LifecycleHarness::new();
+            boot_ready(LifecycleHarness::new())
+        }
+
+        fn boot_ready(mut h: LifecycleHarness) -> (LifecycleHarness, Receiver<()>) {
             let (tx, rx) = mpsc::channel();
             h.controller.waker = Arc::new(move || {
                 let _ = tx.send(());
@@ -3030,6 +3037,81 @@ mod tests {
             h.turn();
             assert!(h.pastes.attempts.lock().unwrap().is_empty());
             assert!(rows(&h).is_empty());
+        }
+
+        const RETIRED_TITLE: &str = "learned.tomlの置換ルールは使われていません";
+        const RETIRED_DETAIL: &str = "ルールをreplace.tomlへ移し、learned.tomlの名前を変えてからkikigakiを再起動してください。手順は設定リファレンス（docs/configuration.md）の「learned.tomlからの移行」にあります。";
+
+        #[test]
+        fn leftover_learned_file_warns_after_ready_and_paste_without_being_applied() {
+            let contents = "[[rule]]\nfrom = [\"ハザー\"]\nto = \"発話\"\n";
+            let (mut h, rx) = boot_ready(LifecycleHarness::new_after(|dir| {
+                std::fs::write(dir.join("learned.toml"), contents).unwrap();
+            }));
+            let assert_notice = |h: &LifecycleHarness| {
+                let status = h.controller.snapshot().status;
+                assert_eq!(status.message.as_deref(), Some(RETIRED_TITLE));
+                assert_eq!(status.detail.as_deref(), Some(RETIRED_DETAIL));
+                assert_eq!(status.level, "warning");
+            };
+            assert_notice(&h);
+
+            utterance(&mut h, HotkeyKey::Standard);
+            finish(&mut h, &rx, EngineKind::Local, 1, "ハザー");
+
+            assert_eq!(*h.pastes.attempts.lock().unwrap(), ["ハザー"]);
+            assert_notice(&h);
+            assert_eq!(
+                std::fs::read(h._temp.path().join("learned.toml")).unwrap(),
+                contents.as_bytes()
+            );
+        }
+
+        #[test]
+        fn learned_file_notice_leaves_startup_and_recording_states_visible() {
+            let h = LifecycleHarness::new_after(|dir| {
+                std::fs::write(dir.join("learned.toml"), "").unwrap();
+            });
+            assert_eq!(h.controller.snapshot().status.message, None);
+
+            let (mut h, _rx) = boot_ready(h);
+            let message = |h: &LifecycleHarness| h.controller.snapshot().status.message;
+            assert_eq!(message(&h).as_deref(), Some(RETIRED_TITLE));
+            edges(&mut h, [HotkeyEdge::Pressed(HotkeyKey::Standard)]);
+            assert_eq!(h.controller.session.state(), State::Recording);
+            assert_eq!(message(&h), None);
+            edges(&mut h, [HotkeyEdge::Released(HotkeyKey::Standard)]);
+            assert_eq!(message(&h), None);
+        }
+
+        #[test]
+        fn no_learned_file_means_no_message_after_ready_and_paste() {
+            let (mut h, rx) = ready();
+            assert_eq!(h.controller.snapshot().status.message, None);
+            utterance(&mut h, HotkeyKey::Standard);
+            finish(&mut h, &rx, EngineKind::Local, 1, "text");
+            assert_eq!(h.controller.snapshot().status.message, None);
+            assert!(!h._temp.path().join("learned.toml").exists());
+        }
+
+        #[test]
+        fn failures_and_degraded_postprocess_outrank_the_learned_file_notice() {
+            // Unparseable content still counts: only existence is checked.
+            let (mut h, _) = boot_ready(LifecycleHarness::new_after(|dir| {
+                std::fs::write(dir.join("learned.toml"), [0xff, b'[']).unwrap();
+            }));
+            let message = |h: &LifecycleHarness| h.controller.snapshot().status.message;
+            assert_eq!(message(&h).as_deref(), Some(RETIRED_TITLE));
+
+            h.controller.postprocess_degraded = Some("raw postprocess".into());
+            assert_eq!(message(&h).as_deref(), Some("raw postprocess"));
+            h.controller.postprocess_degraded = None;
+            assert_eq!(message(&h).as_deref(), Some(RETIRED_TITLE));
+
+            h.disconnected(None);
+            let status = h.controller.snapshot().status;
+            assert_eq!(status.level, "error");
+            assert_eq!(status.detail.as_deref(), Some("engine failed"));
         }
 
         #[test]

@@ -66,6 +66,25 @@ const MEASURE = () => {
   };
 };
 
+async function checkPunctNotice(page, pendingHaas, remote = false) {
+  const note = page.locator('#punctNote');
+  assert.ok(await note.isVisible());
+  const text = await note.innerText();
+  assert.match(text, /今は句読点が付きません/);
+  if (pendingHaas) {
+    assert.match(text, /再起動.*Haas.*句読点が付きます/);
+    assert.doesNotMatch(text, /ダウンロード|mojicast/i);
+  } else {
+    assert.match(text, /再起動.*句読点用のモデル.*ダウンロード/);
+    assert.doesNotMatch(text, /Haas/);
+  }
+  if (remote) {
+    assert.match(await page.locator('#asrModelNote').innerText(), /サーバー/);
+    assert.doesNotMatch(await page.locator('#asrModelNote').innerText(), /Haas|ダウンロード/);
+  }
+  assert.equal(await page.locator('#asrModelFooter').textContent(), remote ? '音声認識サーバー' : 'ReazonSpeech ja-en · Silero VAD');
+}
+
 async function shoot(harnessFile) {
   const { chromium } = require(process.env.PLAYWRIGHT_CORE || 'playwright-core');
   const url = (q) => `file://${harnessFile}?chrome=0&${q}`;
@@ -84,6 +103,71 @@ async function shoot(harnessFile) {
       await page.goto(url(`data=${name}`));
       await page.waitForTimeout(150);
       await shot(page, `${scheme}-${name}`);
+      const punctNote = page.locator('#punctNote');
+      if (name === 'punct-missing') {
+        await checkPunctNotice(page, false);
+        for (const model of ['haas', 'reazonspeech']) {
+          const button = page.locator(`#asrModelSeg button[data-value="${model}"]`);
+          await button.click();
+          assert.equal(await button.getAttribute('aria-pressed'), 'true');
+          await checkPunctNotice(page, model === 'haas');
+        }
+        for (const choice of ['off', 'on']) {
+          const button = page.locator(`#punctSeg button[data-value="${choice}"]`);
+          await button.click();
+          assert.equal(await button.getAttribute('aria-pressed'), 'true');
+          assert.equal(await punctNote.isVisible(), choice === 'on');
+        }
+        // Hold the ASR reply with punctuation off. A concurrent enable would
+        // finish first, then lose its notice when the older reply arrives.
+        await page.click('#punctSeg [data-value="off"]');
+        await page.evaluate(() => { window.__HARNESS__.delayNextSave = true; });
+        await page.click('#asrModelSeg [data-value="haas"]');
+        await page.evaluate(() => document.querySelector('#punctSeg [data-value="on"]').click());
+        const enabled = await punctNote.isVisible();
+        await page.evaluate(() => window.__HARNESS__.releaseSave());
+        assert.equal(await punctNote.isVisible(), enabled, 'late ASR reply hid the punctuation notice');
+        assert.equal(enabled, false, 'punctuation save overlapped ASR save');
+
+        // A failed ASR save re-renders from cache after a late dictionary reply.
+        await page.evaluate(() => { window.__HARNESS__.delayNextSave = true; });
+        await page.click('#builtinReplaceDictSwitch');
+        await page.click('#punctSeg [data-value="on"]');
+        await checkPunctNotice(page, true);
+        await page.evaluate(() => {
+          window.__HARNESS__.releaseSave();
+          window.__HARNESS__.failNextSave = true;
+        });
+        assert.equal(await page.getAttribute('#builtinReplaceDictSwitch', 'aria-checked'), 'false');
+        await page.click('#asrModelSeg [data-value="reazonspeech"]');
+        assert.ok(await page.locator('#asrModelRow + .inline-err').isVisible());
+        assert.equal(await page.getAttribute('#punctSeg [data-value="on"]', 'aria-pressed'), 'true');
+        await checkPunctNotice(page, true);
+
+        // Reverse the pending segment, then deliver recovery before the reply
+        // and replay an older snapshot.
+        await page.evaluate(() => { window.__HARNESS__.delayNextSave = true; });
+        await page.click('#punctSeg [data-value="on_strip"]');
+        const asr = page.locator('#asrModelSeg [data-value="reazonspeech"]');
+        assert.ok(await asr.isDisabled());
+        await page.evaluate(() => {
+          const { fixture, emit, releaseSave } = window.__HARNESS__;
+          const recovered = structuredClone(fixture);
+          recovered.revision++;
+          recovered.status.local_punct = recovered.settings.local_punct = true;
+          recovered.settings.punct_needs_download = false;
+          emit({ kind: 'snapshot', ...recovered });
+          emit({ kind: 'snapshot', ...fixture });
+          releaseSave();
+        });
+        assert.ok(await asr.isEnabled());
+        assert.ok(await punctNote.isHidden());
+        assert.match(await page.locator('#asrModelFooter').textContent(), /ReazonSpeech.*mojicast/);
+      } else if (name === 'haas-pending-punct-missing' || name === 'remote-punct-missing') {
+        await checkPunctNotice(page, name === 'haas-pending-punct-missing', name === 'remote-punct-missing');
+      } else {
+        assert.ok(await punctNote.isHidden());
+      }
       if (name === 'onb-remote') {
         const disclosure = page.locator('#audioDisclosure');
         const mic = page.locator('#stepMicButton');

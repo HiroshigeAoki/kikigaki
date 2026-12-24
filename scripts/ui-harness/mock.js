@@ -43,11 +43,13 @@
   const MODEL_PATH_ERROR = 'sherpa-onnx: Failed to load model at models/reazonspeech/encoder.int8.onnx: Protobuf parsing failed';
 
   const baseSettings = {
+    engine: 'local',
     asr_model: 'haas',
     asr_model_applied: 'haas',
     hotkey: 'Ctrl+Space',
     punct_choice: 'on_strip',
     local_punct: false,
+    punct_needs_download: false,
     strip_trailing_period: true,
     builtin_replace_dict: true,
     transcript_log: false,
@@ -84,6 +86,18 @@
 
   const FIXTURES = {
     demo: snap(),
+    'punct-missing': snap({
+      settings: { asr_model: 'reazonspeech', asr_model_applied: 'reazonspeech', punct_needs_download: true },
+      history: [],
+    }),
+    'haas-pending-punct-missing': snap({
+      settings: { asr_model: 'haas', asr_model_applied: 'reazonspeech', punct_needs_download: true },
+      history: [],
+    }),
+    'remote-punct-missing': snap({
+      settings: { engine: 'remote', asr_model: 'haas', asr_model_applied: 'reazonspeech', punct_needs_download: true },
+      history: [],
+    }),
     'haas-pending': snap({ settings: { asr_model: 'haas', asr_model_applied: 'reazonspeech', local_punct: true } }),
     'haas-applied': snap({ settings: { asr_model: 'haas', asr_model_applied: 'haas' } }),
     worst: snap({
@@ -131,14 +145,36 @@
 
   window.__TAURI__ = {
     core: {
-      invoke(cmd) {
+      invoke(cmd, args) {
         if (cmd === 'get_snapshot') return new Promise((r) => setTimeout(() => r(structuredClone(window.__HARNESS__.fixture)), 0));
         if (FAIL) return Promise.reject(LONG_COMMAND_ERROR);
-        if (cmd === 'apply_settings') return Promise.resolve(structuredClone(fixture.settings));
+        if (cmd === 'apply_settings' && window.__HARNESS__.failNextSave) {
+          window.__HARNESS__.failNextSave = false;
+          return Promise.reject(LONG_COMMAND_ERROR);
+        }
+        if (cmd === 'apply_settings' && 'builtinReplaceDict' in args.patch) fixture.settings.builtin_replace_dict = args.patch.builtinReplaceDict;
+        if (cmd === 'apply_settings' && args.patch.asrModel) fixture.settings.asr_model = args.patch.asrModel;
+        if (cmd === 'apply_settings' && DATA === 'punct-missing' && args.patch.punctuation) {
+          const choice = args.patch.punctuation;
+          Object.assign(fixture.settings, {
+            punct_choice: choice, strip_trailing_period: choice === 'on_strip', punct_needs_download: choice !== 'off',
+          });
+        }
+        if (cmd === 'apply_settings') {
+          const reply = structuredClone(fixture.settings);
+          if (window.__HARNESS__.delayNextSave) {
+            window.__HARNESS__.delayNextSave = false;
+            return new Promise((resolve) => { window.__HARNESS__.releaseSave = () => resolve(reply); });
+          }
+          return Promise.resolve(reply);
+        }
         if (cmd === 'end_hotkey_capture') return Promise.resolve(structuredClone(fixture.settings));
         return Promise.resolve(null);
       },
     },
-    event: { listen: () => Promise.resolve(() => {}) },
+    event: { listen: async (_, listener) => {
+      window.__HARNESS__.emit = (payload) => listener({ payload });
+      return () => {};
+    } },
   };
 })();

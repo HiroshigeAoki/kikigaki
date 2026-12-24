@@ -98,8 +98,15 @@ test('asrModelNote distinguishes saved and applied models', () => {
 });
 
 test('asrModelFooter describes the applied model', () => {
-  assert.equal(f.asrModelFooter('reazonspeech'), 'ReazonSpeech ja-en · Silero VAD · mojicast');
+  assert.equal(f.asrModelFooter('reazonspeech', true), 'ReazonSpeech ja-en · Silero VAD · mojicast');
+  assert.equal(f.asrModelFooter('reazonspeech', false), 'ReazonSpeech ja-en · Silero VAD');
   assert.equal(f.asrModelFooter('haas'), 'Haas-ja v1.0 · Silero VAD');
+});
+
+test('remote recognition uses the server regardless of the saved local model', () => {
+  assert.match(f.asrModelNote('haas', 'reazonspeech', 'remote'), /サーバー/);
+  assert.equal(f.asrModelFooter('reazonspeech', false, 'remote'), '音声認識サーバー');
+  assert.equal(f.asrModelFooter('haas', true, 'remote'), '音声認識サーバー · mojicast');
 });
 
 test('statusKeysLine shows the standard chord', () => {

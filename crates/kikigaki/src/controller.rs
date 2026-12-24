@@ -1,6 +1,7 @@
 //! Tauri-free push-to-talk controller and its injected platform ports.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -56,7 +57,9 @@ pub enum ControllerCmd {
         new_chord: Option<String>,
         reply: ReplyTx<crate::settings::SettingsSnapshot>,
     },
-    SetWindowFocused(bool),
+    /// Republishes settings so files changed while the user was away are noticed. Never used to
+    /// decide whether a hotkey press counts; `HotkeySender` does that when the press arrives.
+    SettingsFocused,
     RescanOnboarding,
     Quit,
 }
@@ -151,6 +154,7 @@ pub struct ControllerClient {
 pub struct HotkeySender {
     tx: Sender<HotkeyEdge>,
     client: ControllerClient,
+    window_focused: Arc<AtomicBool>,
 }
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -194,7 +198,19 @@ impl ControllerClient {
 }
 
 impl HotkeySender {
+    pub fn set_window_focused(&self, focused: bool) {
+        self.window_focused.store(focused, Ordering::SeqCst);
+        if focused {
+            self.client.send(ControllerCmd::SettingsFocused);
+        }
+    }
+
     pub fn send(&self, edge: HotkeyEdge) {
+        // Focus can change again before the controller drains this edge. Always
+        // forward releases so gaining focus cannot strand a recording.
+        if matches!(edge, HotkeyEdge::Pressed(_)) && self.window_focused.load(Ordering::SeqCst) {
+            return;
+        }
         let _ = self.tx.send(edge);
         self.client.wake();
     }
@@ -240,6 +256,7 @@ pub fn client_channels() -> (
     let hotkey = HotkeySender {
         tx: hotkey_tx,
         client: client.clone(),
+        window_focused: Arc::new(AtomicBool::new(false)),
     };
     (client, rx, hotkey, hotkey_rx)
 }
@@ -449,7 +466,6 @@ struct Controller {
     onboarding: Option<OnboardingState>,
     bootstrap_error: Option<BootstrapError>,
     download_in_flight: bool,
-    window_focused: bool,
     capturing_hotkey: bool,
     last_snapshot: Option<UiSnapshot>,
     dirty: bool,
@@ -551,7 +567,6 @@ impl Controller {
             onboarding,
             bootstrap_error,
             download_in_flight: false,
-            window_focused: false,
             capturing_hotkey: false,
             last_snapshot: None,
             dirty: true,
@@ -647,7 +662,8 @@ impl Controller {
             } => {
                 self.end_hotkey_capture(key, new_chord, reply);
             }
-            ControllerCmd::SetWindowFocused(focused) => self.window_focused = focused,
+            // Marking the snapshot dirty above is the whole effect.
+            ControllerCmd::SettingsFocused => {}
             ControllerCmd::RescanOnboarding => {
                 let was_onboarding = self.onboarding.is_some();
                 let previous_download = self
@@ -745,7 +761,7 @@ impl Controller {
         if !pressed && self.active.is_none_or(|gen| !self.owners.contains(&gen)) {
             return;
         }
-        let Some(input) = hotkey_input(edge, self.window_focused, self.capturing_hotkey) else {
+        let Some(input) = hotkey_input(edge, self.capturing_hotkey) else {
             return;
         };
         self.dirty = true;
@@ -1367,9 +1383,9 @@ impl Controller {
     }
 }
 
-fn hotkey_input(edge: HotkeyEdge, window_focused: bool, capturing_hotkey: bool) -> Option<Input> {
+fn hotkey_input(edge: HotkeyEdge, capturing_hotkey: bool) -> Option<Input> {
     match edge {
-        HotkeyEdge::Pressed(_) if window_focused || capturing_hotkey => None,
+        HotkeyEdge::Pressed(_) if capturing_hotkey => None,
         HotkeyEdge::Pressed(_) => Some(Input::Pressed),
         HotkeyEdge::Released(_) => Some(Input::Released),
     }
@@ -1505,7 +1521,7 @@ mod tests {
             HotkeyEdge::Pressed(HotkeyKey::Standard),
             HotkeyEdge::Released(HotkeyKey::Standard),
         ] {
-            assert!(hotkey_input(edge, false, false).is_some());
+            assert!(hotkey_input(edge, false).is_some());
         }
     }
 
@@ -3010,17 +3026,19 @@ mod tests {
             use crate::settings::PunctSetting;
             let (mut h, _rx, model) = ready_with_mojicast(false);
             assert!(set_punct(&mut h, PunctSetting::On).punct_needs_download);
+            let (_, commands, hotkey, _) = client_channels();
             for installed in [true, false] {
-                h.controller
-                    .handle_command(ControllerCmd::SetWindowFocused(false));
+                hotkey.set_window_focused(false);
                 h.controller.publish_if_changed();
                 if installed {
                     std::fs::write(&model, "").unwrap();
                 } else {
                     std::fs::remove_file(&model).unwrap();
                 }
-                h.controller
-                    .handle_command(ControllerCmd::SetWindowFocused(true));
+                hotkey.set_window_focused(true);
+                for command in commands.try_iter() {
+                    h.controller.handle_command(command);
+                }
                 h.controller.publish_if_changed();
                 let snapshot = h.controller.last_snapshot.as_ref().unwrap();
                 assert_eq!(snapshot.status.local_punct, installed);
@@ -3231,15 +3249,68 @@ mod tests {
         }
 
         #[test]
-        fn standard_key_obeys_focus_and_capture_suppression() {
-            for focused in [false, true] {
-                let (mut h, _) = ready();
-                h.controller.window_focused = focused;
-                h.controller.capturing_hotkey = !focused;
-                edges(&mut h, [HotkeyEdge::Pressed(HotkeyKey::Standard)]);
-                assert!(h.controller.owners.is_empty());
-                assert_eq!(h.controller.session.state(), State::Idle);
+        fn focused_press_cannot_overtake_focus_behind_a_wake() {
+            let (mut h, _) = ready();
+            let (client, commands, hotkey, pending) = client_channels();
+            let window = hotkey.clone();
+            client.wake();
+            window.set_window_focused(true);
+            hotkey.send(HotkeyEdge::Pressed(HotkeyKey::Standard));
+
+            // The run loop drains all edges after just one command.
+            h.controller.handle_command(commands.try_recv().unwrap());
+            edges(&mut h, pending.try_iter());
+            assert_eq!(h.controller.session.state(), State::Idle);
+            assert!(h.controller.owners.is_empty());
+        }
+
+        #[test]
+        fn focused_press_is_suppressed_even_with_a_full_command_queue() {
+            let (mut h, _) = ready();
+            let (client, commands, hotkey, pending) = client_channels();
+            while client.tx.try_send(ControllerCmd::Wake).is_ok() {}
+            hotkey.set_window_focused(true);
+            hotkey.send(HotkeyEdge::Pressed(HotkeyKey::Standard));
+
+            for command in commands.try_iter() {
+                h.controller.handle_command(command);
             }
+            edges(&mut h, pending.try_iter());
+            assert_eq!(h.controller.session.state(), State::Idle);
+            assert!(h.controller.owners.is_empty());
+        }
+
+        #[test]
+        fn focused_press_stays_suppressed_after_focus_loss_before_processing() {
+            let (mut h, _) = ready();
+            let (_, commands, hotkey, pending) = client_channels();
+            hotkey.set_window_focused(true);
+            hotkey.send(HotkeyEdge::Pressed(HotkeyKey::Standard));
+            hotkey.set_window_focused(false);
+
+            for command in commands.try_iter() {
+                h.controller.handle_command(command);
+            }
+            edges(&mut h, pending.try_iter());
+            assert_eq!(h.controller.session.state(), State::Idle);
+
+            hotkey.send(HotkeyEdge::Pressed(HotkeyKey::Standard));
+            hotkey.set_window_focused(true);
+            edges(&mut h, pending.try_iter());
+            assert_eq!(h.controller.session.state(), State::Recording);
+
+            hotkey.send(HotkeyEdge::Released(HotkeyKey::Standard));
+            edges(&mut h, pending.try_iter());
+            assert_eq!(h.controller.session.state(), State::Finalizing);
+        }
+
+        #[test]
+        fn standard_key_obeys_capture_suppression() {
+            let (mut h, _) = ready();
+            h.controller.capturing_hotkey = true;
+            edges(&mut h, [HotkeyEdge::Pressed(HotkeyKey::Standard)]);
+            assert!(h.controller.owners.is_empty());
+            assert_eq!(h.controller.session.state(), State::Idle);
         }
 
         #[test]
@@ -4194,8 +4265,7 @@ mod tests {
             .hotkey
             .send(HotkeyEdge::Pressed(HotkeyKey::Standard));
         wait_snapshot(&harness, |snapshot| snapshot.status.state == "recording");
-        harness.client.send(ControllerCmd::SetWindowFocused(true));
-        thread::sleep(Duration::from_millis(30));
+        harness.hotkey.set_window_focused(true);
 
         harness
             .hotkey
@@ -4216,12 +4286,11 @@ mod tests {
         });
         let now = Instant::now();
         session.handle(Input::Engine(Event::Ready { sr: SAMPLE_RATE }), now);
-        let pressed = hotkey_input(HotkeyEdge::Pressed(HotkeyKey::Standard), false, false).unwrap();
+        let pressed = hotkey_input(HotkeyEdge::Pressed(HotkeyKey::Standard), false).unwrap();
         session.handle(pressed, now);
         assert_eq!(session.state(), State::Recording);
 
-        let released =
-            hotkey_input(HotkeyEdge::Released(HotkeyKey::Standard), false, true).unwrap();
+        let released = hotkey_input(HotkeyEdge::Released(HotkeyKey::Standard), true).unwrap();
         session.handle(released, now + Duration::from_millis(1));
         assert_eq!(session.state(), State::Finalizing);
         session.handle(
@@ -4837,12 +4906,16 @@ mod tests {
     #[test]
     fn window_focus_suppresses_the_hotkey() {
         let harness = ready_harness();
-        harness.client.send(ControllerCmd::SetWindowFocused(true));
-        thread::sleep(Duration::from_millis(50));
+        harness.hotkey.set_window_focused(true);
         harness
             .hotkey
             .send(HotkeyEdge::Pressed(HotkeyKey::Standard));
-        thread::sleep(Duration::from_millis(100));
+        // Wait for a full drain turn before checking for an unwanted mic start.
+        harness.client.wake();
+        harness
+            .client
+            .send_and_wait(|reply| ControllerCmd::ClearHistory { reply })
+            .unwrap();
         assert_eq!(latest(&harness).unwrap().status.state, "idle");
         assert_eq!(harness.mic.starts.load(Ordering::Relaxed), 0);
     }

@@ -90,15 +90,21 @@ function applyStatus(status) {
   renderChord(status.hotkey);
 }
 
-function applyAsrModel(settings) {
+function applyModelAndPunctuation(settings) {
+  const { engine, asr_model: saved, asr_model_applied: applied } = settings;
   for (const button of document.querySelectorAll('#asrModelSeg button')) {
-    button.setAttribute('aria-pressed', String(button.dataset.value === settings.asr_model));
+    button.setAttribute('aria-pressed', String(button.dataset.value === saved));
   }
-  document.getElementById('asrModelNote').textContent = asrModelNote(settings.asr_model, settings.asr_model_applied);
-  document.getElementById('asrModelFooter').textContent = asrModelFooter(settings.asr_model_applied);
-}
-
-function applyPunctSeg(settings) {
+  document.getElementById('asrModelNote').textContent = asrModelNote(saved, applied, engine);
+  document.getElementById('asrModelFooter').textContent = asrModelFooter(applied, settings.local_punct, engine);
+  const note = document.getElementById('punctNote');
+  note.hidden = !settings.punct_needs_download;
+  if (!note.hidden) {
+    const pendingHaas = engine === 'local' && applied === 'reazonspeech' && saved === 'haas';
+    note.querySelector('span').textContent = pendingHaas
+      ? '再起動すると Haas に切り替わり、句読点が付きます。'
+      : 'kikigaki を再起動して、句読点用のモデルをダウンロードしてください。';
+  }
   for (const button of document.querySelectorAll('#punctSeg button')) {
     button.setAttribute('aria-pressed', String(button.dataset.value === settings.punct_choice));
   }
@@ -120,10 +126,20 @@ function applyTranscriptLog(settings) {
   if (control.getAttribute('aria-busy') !== 'true') control.setAttribute('aria-checked', String(settings.transcript_log));
 }
 
-// `sinceRevision` is the snapshot revision seen when the command was sent; a snapshot that
-// arrived while it was in flight is newer than the command's reply, so the reply is dropped.
-function cacheSettings(settings, sinceRevision = appliedRevision) {
-  if (currentSnapshot && appliedRevision === sinceRevision) currentSnapshot = { ...currentSnapshot, settings };
+// Independent saves can reply out of order before the next snapshot.
+const savedFields = {
+  hotkey: ['hotkey'],
+  builtinReplaceDict: ['builtin_replace_dict'],
+  transcriptLog: ['transcript_log'],
+  asrModel: ['asr_model'],
+  punctuation: ['punct_choice', 'strip_trailing_period', 'local_punct', 'punct_needs_download'],
+};
+
+function cacheSettings(key, reply, sinceRevision) {
+  if (!currentSnapshot || appliedRevision !== sinceRevision) return;
+  const settings = { ...currentSnapshot.settings };
+  for (const field of savedFields[key]) settings[field] = reply[field];
+  currentSnapshot = { ...currentSnapshot, settings };
 }
 
 function applyAutostart(autostart) {
@@ -259,8 +275,7 @@ function applySnapshot(snapshot) {
   currentSnapshot = snapshot;
   applyStatus(snapshot.status);
   applyHotkeys(snapshot.settings);
-  applyAsrModel(snapshot.settings);
-  applyPunctSeg(snapshot.settings);
+  applyModelAndPunctuation(snapshot.settings);
   applyBuiltinReplaceDict(snapshot.settings);
   applyTranscriptLog(snapshot.settings);
   applyAutostart(snapshot.autostart);
@@ -346,7 +361,7 @@ async function endHotkeyCapture(key, newChord) {
   const sinceRevision = appliedRevision;
   try {
     const settings = await invoke('end_hotkey_capture', { key, newChord });
-    cacheSettings(settings, sinceRevision);
+    cacheSettings('hotkey', settings, sinceRevision);
     if (currentSnapshot) applyHotkeys(currentSnapshot.settings);
     if (newChord) showInlineError(control.button, '✓ 保存しました', false, 3000);
   } catch (error) {
@@ -441,7 +456,7 @@ function bindSwitch(control, patchKey, onSettings) {
           autostart: { ...currentSnapshot.autostart, enabled } };
       } else {
         const settings = await invoke('apply_settings', { patch: { [patchKey]: enabled } });
-        cacheSettings(settings, sinceRevision);
+        cacheSettings(patchKey, settings, sinceRevision);
       }
     } catch (error) {
       control.setAttribute('aria-checked', String(previous));
@@ -458,43 +473,31 @@ bindSwitch(document.getElementById('builtinReplaceDictSwitch'), 'builtinReplaceD
 bindSwitch(document.getElementById('transcriptLogSwitch'), 'transcriptLog', (snapshot) => applyTranscriptLog(snapshot.settings));
 bindSwitch(document.getElementById('autostartSwitch'), 'autostart', (snapshot) => applyAutostart(snapshot.autostart));
 
-for (const button of document.querySelectorAll('#asrModelSeg button')) {
-  button.addEventListener('click', async () => {
-    if (button.disabled) return;
-    const buttons = [...document.querySelectorAll('#asrModelSeg button')];
-    for (const control of buttons) control.disabled = true;
-    const sinceRevision = appliedRevision;
-    try {
-      const settings = await invoke('apply_settings', { patch: { asrModel: button.dataset.value } });
-      cacheSettings(settings, sinceRevision);
-      applyAsrModel(currentSnapshot ? currentSnapshot.settings : settings);
-    } catch (error) {
-      if (currentSnapshot) applyAsrModel(currentSnapshot.settings);
-      showInlineError(document.getElementById('asrModelSeg'), error);
-    } finally {
-      for (const control of buttons) control.disabled = false;
-    }
-  });
+// Both saves return the full settings at the same snapshot revision.
+const modelAndPunctButtons = document.querySelectorAll('#asrModelSeg button, #punctSeg button');
+function bindSegment(id, key) {
+  for (const button of document.querySelectorAll(`#${id} button`)) {
+    button.addEventListener('click', async () => {
+      if (button.disabled) return;
+      for (const control of modelAndPunctButtons) control.disabled = true;
+      const sinceRevision = appliedRevision;
+      try {
+        const patch = { [key]: button.dataset.value };
+        const settings = await invoke('apply_settings', { patch });
+        cacheSettings(key, settings, sinceRevision);
+        applyModelAndPunctuation(currentSnapshot ? currentSnapshot.settings : settings);
+      } catch (error) {
+        if (currentSnapshot) applyModelAndPunctuation(currentSnapshot.settings);
+        showInlineError(document.getElementById(id), error);
+      } finally {
+        for (const control of modelAndPunctButtons) control.disabled = false;
+      }
+    });
+  }
 }
 
-for (const button of document.querySelectorAll('#punctSeg button')) {
-  button.addEventListener('click', async () => {
-    if (button.disabled) return;
-    const buttons = [...document.querySelectorAll('#punctSeg button')];
-    for (const control of buttons) control.disabled = true;
-    try {
-      const patch = { punctuation: button.dataset.value };
-      const settings = await invoke('apply_settings', { patch });
-      cacheSettings(settings);
-      applyPunctSeg(settings);
-    } catch (error) {
-      if (currentSnapshot) applyPunctSeg(currentSnapshot.settings);
-      showInlineError(document.getElementById('punctSeg'), error);
-    } finally {
-      for (const control of buttons) control.disabled = false;
-    }
-  });
-}
+bindSegment('asrModelSeg', 'asrModel');
+bindSegment('punctSeg', 'punctuation');
 
 document.getElementById('openConfigButton').addEventListener('click', () => {
   invoke('open_config').catch((error) => showInlineError(document.getElementById('openConfigButton'), error));

@@ -727,6 +727,7 @@ impl Controller {
             hotkey: Some(chord.clone()),
             ..SettingsPatch::default()
         };
+        self.sync_punct_load();
         match self.settings.apply(patch) {
             Ok(_) => {
                 tracing::info!(?key, chord = %chord, "hotkey re-registered after settings change");
@@ -869,6 +870,7 @@ impl Controller {
                 message: "キーの組み合わせはキー入力で変更してください".into(),
             });
         }
+        self.sync_punct_load();
         let snapshot = self.settings.apply(patch)?;
         self.hotwords_desired = snapshot.builtin_replace_dict;
         self.reconcile_pending = self.hotwords_desired != self.hotwords_applied;
@@ -1318,11 +1320,23 @@ impl Controller {
         )
     }
 
+    fn sync_punct_load(&mut self) {
+        if self
+            .postprocess
+            .as_ref()
+            .is_some_and(PostprocessWorker::punctuator_loaded)
+        {
+            self.settings.mark_punct_loaded();
+        }
+    }
+
     fn publish_if_changed(&mut self) {
         if !self.dirty {
             return;
         }
         self.dirty = false;
+        self.sync_punct_load();
+        self.settings.refresh_pending_punct();
         let mut snapshot = self.snapshot();
         if self.last_snapshot.as_ref() == Some(&snapshot) {
             return;
@@ -1788,6 +1802,7 @@ mod tests {
         gate: Mutex<Option<BuildGate>>,
         punctuator: Arc<PunctuatorState>,
         load_punctuator: Arc<Mutex<Vec<bool>>>,
+        models_dir: Option<PathBuf>,
     }
 
     impl FakePostprocessFactory {
@@ -1798,6 +1813,7 @@ mod tests {
                 gate: Mutex::new(gate),
                 punctuator: Arc::new(PunctuatorState::default()),
                 load_punctuator: Arc::new(Mutex::new(Vec::new())),
+                models_dir: None,
             }
         }
     }
@@ -1815,10 +1831,18 @@ mod tests {
                 gate.entered.send(()).unwrap();
                 gate.release.recv().unwrap();
             }
+            let state = Arc::clone(&self.punctuator);
+            let punctuator: Box<dyn Punctuator> = if let Some(dir) = &self.models_dir {
+                kikigaki_core::postprocess::optional_mojicast_punctuator(dir.clone(), move || {
+                    Ok(Box::new(PeriodPunctuator(Arc::clone(&state))))
+                })?
+            } else {
+                Box::new(PeriodPunctuator(state))
+            };
             Ok(PostprocessWorker::spawn_with_waker(
                 Pipeline::new(
                     ReplaceFile::new(self.replace_file.clone()),
-                    Box::new(PeriodPunctuator(Arc::clone(&self.punctuator))),
+                    punctuator,
                     kikigaki_core::postprocess::PostprocessSettings::default(),
                     Arc::clone(&self.builtin),
                     builtin_enabled,
@@ -2173,7 +2197,7 @@ mod tests {
             let path = temp.path().join("config.toml");
             let replace_file = temp.path().join("replace.toml");
             std::fs::write(&replace_file, "").unwrap();
-            std::fs::write(&path, format!("replace_file = {:?}\nmetrics_path = {:?}\ntranscript_dir = {:?}\nlearned_file = {:?}\n[asr]\nmodel = \"reazonspeech\"\n[punct]\nenabled = false\n", replace_file, temp.path().join("metrics.jsonl"), temp.path().join("transcripts"), temp.path().join("learned.toml"))).unwrap();
+            std::fs::write(&path, format!("replace_file = {:?}\nmetrics_path = {:?}\ntranscript_dir = {:?}\nlearned_file = {:?}\nmodels_dir = {:?}\n[asr]\nmodel = \"reazonspeech\"\n[punct]\nenabled = false\n", replace_file, temp.path().join("metrics.jsonl"), temp.path().join("transcripts"), temp.path().join("learned.toml"), temp.path().join("models"))).unwrap();
             let capabilities = Capabilities {
                 punct: true,
                 remote_engine: true,
@@ -2303,7 +2327,10 @@ mod tests {
         }
 
         fn ready() -> (LifecycleHarness, Receiver<()>) {
-            let mut h = LifecycleHarness::new();
+            boot_ready(LifecycleHarness::new())
+        }
+
+        fn boot_ready(mut h: LifecycleHarness) -> (LifecycleHarness, Receiver<()>) {
             let (tx, rx) = mpsc::channel();
             h.controller.waker = Arc::new(move || {
                 let _ = tx.send(());
@@ -2859,18 +2886,189 @@ mod tests {
             assert_no_submission(&mut h);
         }
 
-        #[test]
-        fn saving_haas_keeps_running_local_postprocess_and_punct_flags() {
-            use kikigaki_core::config::AsrModel;
-            let (mut h, rx) = ready();
+        fn ready_with_mojicast(installed: bool) -> (LifecycleHarness, Receiver<()>, PathBuf) {
+            let mut h = LifecycleHarness::new();
+            let config = h.controller.settings.config();
+            let mut factory = FakePostprocessFactory::new(config.replace_file.clone(), None);
+            factory.models_dir = Some(config.models_dir.clone());
+            h.controller.postprocess_factory = Box::new(factory);
+            let dir = config.models_dir.join("mojicast-punct");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("vocab.txt"), "").unwrap();
+            let model = dir.join("punct_bert.int8.onnx");
+            if installed {
+                std::fs::write(&model, "").unwrap();
+            }
+            let (h, rx) = boot_ready(h);
+            (h, rx, model)
+        }
+
+        fn set_punct(
+            h: &mut LifecycleHarness,
+            choice: crate::settings::PunctSetting,
+        ) -> SettingsSnapshot {
             h.controller
                 .apply_settings(SettingsPatch {
-                    punctuation: Some(crate::settings::PunctSetting::On),
+                    punctuation: Some(choice),
+                    ..SettingsPatch::default()
+                })
+                .unwrap()
+        }
+
+        #[test]
+        fn runtime_punct_loses_files_before_first_load() {
+            use crate::settings::PunctSetting;
+            let (mut h, rx, model) = ready_with_mojicast(false);
+            assert!(set_punct(&mut h, PunctSetting::On).punct_needs_download);
+            std::fs::write(&model, "").unwrap();
+            edges(&mut h, [HotkeyEdge::Pressed(HotkeyKey::Standard)]);
+            h.controller.publish_if_changed();
+            assert!(h.controller.settings_snapshot().local_punct);
+
+            std::fs::remove_file(&model).unwrap();
+            edges(&mut h, [HotkeyEdge::Released(HotkeyKey::Standard)]);
+            finish(&mut h, &rx, EngineKind::Local, 1, "甲");
+            h.controller.publish_if_changed();
+            assert_eq!(*h.pastes.attempts.lock().unwrap(), ["甲"]);
+            let snapshot = h.controller.last_snapshot.as_ref().unwrap();
+            assert!(snapshot.settings.punct_needs_download);
+            assert!(!snapshot.status.local_punct);
+
+            std::fs::write(model, "").unwrap();
+            utterance(&mut h, HotkeyKey::Standard);
+            finish(&mut h, &rx, EngineKind::Local, 2, "乙");
+            h.controller.publish_if_changed();
+            assert!(h.controller.settings_snapshot().local_punct);
+            assert_eq!(*h.pastes.attempts.lock().unwrap(), ["甲", "乙。"]);
+        }
+
+        #[test]
+        fn runtime_punct_keeps_lazy_load_across_off_on_after_deletion() {
+            use crate::settings::PunctSetting;
+            let (mut h, rx, model) = ready_with_mojicast(false);
+            std::fs::write(&model, "").unwrap();
+            assert!(set_punct(&mut h, PunctSetting::On).local_punct);
+            utterance(&mut h, HotkeyKey::Standard);
+            finish(&mut h, &rx, EngineKind::Local, 1, "甲");
+            std::fs::remove_file(model).unwrap();
+            h.controller.publish_if_changed();
+            assert!(h.controller.settings_snapshot().local_punct);
+            assert!(!set_punct(&mut h, PunctSetting::Off).local_punct);
+            let saved = set_punct(&mut h, PunctSetting::On);
+            assert!(!saved.punct_needs_download);
+            assert!(saved.local_punct);
+            utterance(&mut h, HotkeyKey::Standard);
+            finish(&mut h, &rx, EngineKind::Local, 2, "乙");
+            assert_eq!(*h.pastes.attempts.lock().unwrap(), ["甲。", "乙。"]);
+        }
+
+        #[test]
+        fn runtime_punct_uses_model_loaded_at_launch_after_deletion() {
+            use crate::settings::PunctSetting;
+            let (mut h, rx, model) = ready_with_mojicast(true);
+            std::fs::remove_file(model).unwrap();
+            let saved = set_punct(&mut h, PunctSetting::On);
+            assert!(!saved.punct_needs_download);
+            assert!(saved.local_punct);
+            utterance(&mut h, HotkeyKey::Standard);
+            finish(&mut h, &rx, EngineKind::Local, 1, "甲");
+            assert_eq!(*h.pastes.attempts.lock().unwrap(), ["甲。"]);
+        }
+
+        #[test]
+        fn enabling_punctuation_without_mojicast_reports_pending_download() {
+            use crate::settings::PunctSetting;
+            let (mut h, _rx, _) = ready_with_mojicast(false);
+            let starts = h.startup.starts.load(Ordering::Relaxed);
+            assert_eq!(
+                h.controller.settings_snapshot().punct_choice,
+                PunctSetting::Off
+            );
+            for choice in [PunctSetting::On, PunctSetting::OnStrip, PunctSetting::Off] {
+                let saved = set_punct(&mut h, choice);
+                assert_eq!(saved.punct_choice, choice);
+                assert!(!saved.local_punct, "missing Mojicast cannot punctuate");
+                h.turn();
+                let snapshot = h.controller.snapshot();
+                assert_eq!(snapshot.settings, saved);
+                assert!(!snapshot.status.local_punct);
+                assert_eq!(
+                    serde_json::to_value(saved).unwrap()["punct_needs_download"],
+                    choice != PunctSetting::Off
+                );
+                assert!(snapshot.onboarding.is_none());
+                assert_eq!(h.startup.starts.load(Ordering::Relaxed), starts);
+                assert_eq!(
+                    h.engine(EngineKind::Local).builds.load(Ordering::Relaxed),
+                    1
+                );
+            }
+        }
+
+        #[test]
+        fn pending_punct_refreshes_when_settings_regain_focus() {
+            use crate::settings::PunctSetting;
+            let (mut h, _rx, model) = ready_with_mojicast(false);
+            assert!(set_punct(&mut h, PunctSetting::On).punct_needs_download);
+            for installed in [true, false] {
+                h.controller
+                    .handle_command(ControllerCmd::SetWindowFocused(false));
+                h.controller.publish_if_changed();
+                if installed {
+                    std::fs::write(&model, "").unwrap();
+                } else {
+                    std::fs::remove_file(&model).unwrap();
+                }
+                h.controller
+                    .handle_command(ControllerCmd::SetWindowFocused(true));
+                h.controller.publish_if_changed();
+                let snapshot = h.controller.last_snapshot.as_ref().unwrap();
+                assert_eq!(snapshot.status.local_punct, installed);
+                assert_eq!(snapshot.settings.punct_needs_download, !installed);
+            }
+        }
+
+        #[test]
+        fn pending_punct_recovers_on_hotkey_press_with_haas_saved_for_restart() {
+            use crate::settings::PunctSetting;
+            use kikigaki_core::config::AsrModel;
+            let (mut h, _rx, model) = ready_with_mojicast(false);
+            h.controller
+                .apply_settings(SettingsPatch {
+                    asr_model: Some(AsrModel::Haas),
                     ..SettingsPatch::default()
                 })
                 .unwrap();
+            let saved = set_punct(&mut h, PunctSetting::OnStrip);
+            assert!(!saved.local_punct);
+            assert!(saved.punct_needs_download);
+            assert_eq!(saved.asr_model_applied, AsrModel::ReazonSpeech);
+            h.controller.publish_if_changed();
+            let revision = h.controller.revision;
+
+            std::fs::write(model, "").unwrap();
+            h.controller.handle_command(ControllerCmd::Wake);
+            h.controller.publish_if_changed();
+            assert!(h.controller.settings_snapshot().punct_needs_download);
+            assert_eq!(h.controller.revision, revision);
+
+            edges(&mut h, [HotkeyEdge::Pressed(HotkeyKey::Standard)]);
+            h.controller.publish_if_changed();
+            let ready = h.controller.last_snapshot.as_ref().unwrap();
+            assert_eq!(ready.revision, revision + 1);
+            assert!(ready.status.local_punct);
+            assert!(ready.settings.local_punct);
+            assert!(!ready.settings.punct_needs_download);
+        }
+
+        #[test]
+        fn saving_haas_keeps_running_local_postprocess_and_punct_flags() {
+            use kikigaki_core::config::AsrModel;
+            let (mut h, rx, _) = ready_with_mojicast(true);
+            set_punct(&mut h, crate::settings::PunctSetting::On);
             let before = h.controller.settings_snapshot();
             assert!(before.local_punct);
+            assert!(!before.punct_needs_download);
             let saved = h
                 .controller
                 .apply_settings(SettingsPatch {

@@ -1,3 +1,6 @@
+# Record of unsafe readings. No code reads this file or curated-extra.tsv any more: check it by hand
+# before adding a word to approved.tsv. approved.tsv cites curated-extra.tsv by line number, so do not
+# insert lines there.
 ゴー	# Common reading for numbers, counters, and the board game; unsafe for Go
 ラスト	# Ordinary Japanese loanword meaning last; unsafe for Rust
 スイフト	# Ordinary adjective and proper-name reading; unsafe for Swift

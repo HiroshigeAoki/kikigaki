@@ -60,6 +60,7 @@ if command -v python3 >/dev/null 2>&1; then
   python3 scripts/hotword-eval/make_hotwords.py render --check
   python3 scripts/hotword-eval/score.py --self-test
   python3 scripts/hotword-eval/pad-wavs.py --self-test
+  python3 scripts/hotword-eval/test_record_voice.py
 else
   echo "SKIP: python3 is unavailable; hotword evaluation self-tests not run"
 fi

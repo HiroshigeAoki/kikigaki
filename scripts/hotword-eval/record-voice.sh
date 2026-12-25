@@ -15,6 +15,7 @@
 # Per sentence: any key to start, any key to stop, then
 #   [k]eep / [p]lay / [r]e-record / [s]kip / [q]uit (single keypress, no Enter).
 # Output: ~/eval-wavs-real/<id>.wav (16 kHz mono PCM16, ready for the harness).
+# An existing output directory must be owned by you, have mode 0700, and not be a symlink.
 # Copy this script plus data/target.tsv and data/negative.tsv into one directory
 # on the Mac (e.g. ~/eval-recording/) and run it there. Rejects silent takes
 # (virtual devices like "Microsoft Teams Audio" record silence: pick a real mic
@@ -63,8 +64,22 @@ if [ "$DRY_RUN" -eq 0 ]; then
     exit 0
   fi
   umask 077
-  mkdir -p -m 700 "$OUT"
-  chmod 700 "$OUT"
+  # A trailing slash or /. makes -L follow the link. Keep / intact.
+  while [[ $OUT == ?*/ || $OUT == */. ]]; do
+    if [[ $OUT == */. ]]; then OUT=${OUT%.}; else OUT=${OUT%/}; fi
+  done
+  if [[ $OUT == -* ]]; then OUT="./$OUT"; fi
+  if [[ ! -e $OUT && ! -L $OUT ]]; then
+    mkdir -p -m 700 "$OUT"
+  fi
+  # GNU and macOS stat use different formats for uid and octal permissions. Both must
+  # include setuid, setgid and sticky, which macOS keeps out of %Lp.
+  if [[ -L $OUT || ! -d $OUT ]] ||
+     ! owner_mode=$(stat -c '%u:0%a' "$OUT" 2>/dev/null || stat -f '%u:%Mp%Lp' "$OUT") ||
+     [[ $owner_mode != "$EUID:0700" ]]; then
+    echo "unsafe --out: $OUT (use a directory you own with mode 0700 and no symlink)" >&2
+    exit 1
+  fi
 fi
 FFPID=""
 trap 'if [ -n "$FFPID" ]; then kill -INT "$FFPID" 2>/dev/null || true; fi' EXIT

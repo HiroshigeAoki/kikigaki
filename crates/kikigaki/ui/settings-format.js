@@ -77,16 +77,18 @@
     return [...MODIFIERS.filter((name) => modifiers.includes(name)), chordKey].join('+');
   }
 
-  function asrModelNote(saved, applied) {
+  function asrModelNote(saved, applied, engine) {
+    if (engine === 'remote') return '音声認識サーバーの使用中は切り替わりません。';
     if (saved === applied) return '聞き取りに使うモデル';
     return saved === 'haas'
       ? '次の起動から切り替わります。Haas は初回に約 480 MB をダウンロードします'
       : '次の起動から切り替わります';
   }
 
-  function asrModelFooter(applied) {
-    return applied === 'haas' ? 'Haas-ja v1.0 · Silero VAD'
-      : 'ReazonSpeech ja-en · Silero VAD · mojicast';
+  function asrModelFooter(applied, localPunct, engine) {
+    if (engine !== 'remote' && applied === 'haas') return 'Haas-ja v1.0 · Silero VAD';
+    const source = engine === 'remote' ? '音声認識サーバー' : 'ReazonSpeech ja-en · Silero VAD';
+    return source + (localPunct ? ' · mojicast' : '');
   }
 
   const KikigakiFormat = {

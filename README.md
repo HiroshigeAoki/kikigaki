@@ -23,7 +23,7 @@ Fast, private Japanese voice typing. 100% local and open source.
 xattr -d com.apple.quarantine /Applications/kikigaki.app
 ```
 
-初回起動時はオンボーディング画面が開き、マイク権限 → アクセシビリティ権限 → モデルのダウンロードの順に進む。ダウンロードするのはモデルデータのみで約548 MB(展開後は約183 MB)。ONNX Runtimeはアプリに同梱している。リリースは固定の自己署名IDで署名しているため、許可した権限はアップデート後も保持される。
+初回起動時はオンボーディング画面が開き、マイク権限 → アクセシビリティ権限 → モデルのダウンロードの順に進む。ダウンロードするのはモデルデータのみで約480 MB(HaasとSilero VAD)。ONNX Runtimeはアプリに同梱している。リリースは固定の自己署名IDで署名しているため、許可した権限はアップデート後も保持される。
 
 ## プライバシー
 
@@ -52,6 +52,7 @@ xattr -d com.apple.quarantine /Applications/kikigaki.app
 - Haasは一般的な日本語の読み上げ音声で誤りが約半分になる。FLEURS日本語テストセットの文字誤り率はHaasが4.8%、ReazonSpeechが9.0%で、固有名詞や専門用語にも強い
 - ReazonSpeechはキーを離してから貼り付けまで約0.2秒。Haasはそれより遅く、Apple Silicon搭載Macで短い発話なら約0.4秒が目安となる
 - Haasは初回に約480 MBをダウンロードし、実行中は約0.9 GBのメモリを使う
+- ReazonSpeechを初めて使うときは、句読点モデルと合わせて約550 MBをダウンロードする(展開後は約180 MB)
 - 切り替えはkikigakiの次の起動から反映される。ReazonSpeechに戻す場合も同じ
 - Haasは自身で句読点を出力し、聞き取りキーに句読点モデルを適用しないため、末尾の文に必ずしも「。」が付くわけではない
 

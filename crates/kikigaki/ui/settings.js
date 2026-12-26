@@ -452,8 +452,13 @@ function bindSwitch(control, patchKey, onSettings) {
     try {
       if (patchKey === 'autostart') {
         await invoke('set_launch_at_login', { enabled });
-        if (currentSnapshot) currentSnapshot = { ...currentSnapshot,
-          autostart: { ...currentSnapshot.autostart, enabled } };
+        const snapshot = await invoke('get_snapshot');
+        // An unchanged refocus can supersede the toggle without publishing an event.
+        if (snapshot.revision === appliedRevision) {
+          currentSnapshot = { ...currentSnapshot, autostart: snapshot.autostart };
+        } else {
+          applyRevisionedSnapshot(snapshot);
+        }
       } else {
         const settings = await invoke('apply_settings', { patch: { [patchKey]: enabled } });
         cacheSettings(patchKey, settings, sinceRevision);

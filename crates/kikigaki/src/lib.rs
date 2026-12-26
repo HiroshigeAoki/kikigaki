@@ -20,6 +20,8 @@ mod fetch;
 mod onboarding;
 #[cfg(any(test, target_os = "macos"))]
 mod permissions;
+#[cfg(any(test, target_os = "macos"))]
+mod snapshots;
 mod startup;
 
 #[cfg(target_os = "macos")]

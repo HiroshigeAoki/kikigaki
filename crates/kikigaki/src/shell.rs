@@ -12,7 +12,8 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 use tauri_plugin_autostart::ManagerExt as _;
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
-use crate::controller::{ControllerEventSink as _, HotkeyKey, HotkeyPort as _};
+use crate::controller::{HotkeyKey, HotkeyPort as _};
+use crate::snapshots::SnapshotStore;
 
 pub fn run() -> anyhow::Result<()> {
     let process_started_at = Instant::now();
@@ -153,13 +154,12 @@ fn setup(
 
     assert!(
         app.manage(Arc::new(ShellState {
-            latest: Mutex::new(default_snapshot(
-                &handle,
+            snapshots: SnapshotStore::new(default_snapshot(
+                autostart_state(&handle),
                 &settings,
                 onboarding_now.clone(),
                 bootstrap_error.clone(),
             )),
-            revision: std::sync::atomic::AtomicU64::new(0),
             hotkey,
             client,
             controller: Mutex::new(None),
@@ -341,7 +341,7 @@ fn resolve_bootstrap() -> (
 }
 
 fn default_snapshot(
-    app: &AppHandle,
+    autostart: crate::status::AutostartState,
     settings: &crate::settings::SettingsCoordinator,
     onboarding: Option<crate::status::OnboardingState>,
     bootstrap_error: Option<crate::status::BootstrapError>,
@@ -371,7 +371,7 @@ fn default_snapshot(
             strip_trailing_period: settings_snapshot.strip_trailing_period,
         },
         settings: settings_snapshot,
-        autostart: autostart_state(app),
+        autostart,
         onboarding,
         history: Vec::new(),
         bootstrap_error,
@@ -577,8 +577,7 @@ fn tray_view_model(snapshot: &crate::status::UiSnapshot) -> TrayViewModel {
 }
 
 pub(crate) struct ShellState {
-    pub(crate) latest: Mutex<crate::status::UiSnapshot>,
-    revision: std::sync::atomic::AtomicU64,
+    snapshots: SnapshotStore,
     hotkey: crate::controller::HotkeySender,
     pub(crate) client: crate::controller::ControllerClient,
     pub(crate) controller: Mutex<
@@ -609,40 +608,50 @@ struct TauriSink(AppHandle);
 
 impl crate::controller::ControllerEventSink for TauriSink {
     fn publish(&self, snapshot: crate::status::UiSnapshot) {
-        publish_snapshot(&self.0, snapshot);
+        let Some(state) = self.0.try_state::<Arc<ShellState>>() else {
+            return;
+        };
+        let snapshot = state.snapshots.controller(snapshot);
+        if snapshot.onboarding.is_none() {
+            state.stop_onboarding_poll();
+        }
+        emit_snapshot(&self.0, snapshot);
     }
 }
 
-fn publish_snapshot(app: &AppHandle, mut snapshot: crate::status::UiSnapshot) {
-    let Some(state) = app.try_state::<Arc<ShellState>>() else {
-        return;
-    };
-    let revision = state
-        .revision
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        + 1;
-    snapshot.revision = revision;
-    snapshot.autostart = autostart_state(app);
-    if snapshot.onboarding.is_none() {
-        state.stop_onboarding_poll();
-    }
-    *state.latest.lock().unwrap() = snapshot.clone();
+fn emit_snapshot(app: &AppHandle, snapshot: crate::status::UiSnapshot) {
+    let revision = snapshot.revision;
+    let model = tray_view_model(&snapshot);
     let _ = app.emit(
         "kikigaki://event",
         &crate::status::UiEvent {
             revision,
-            kind: crate::status::UiEventKind::Snapshot(Box::new(snapshot.clone())),
+            kind: crate::status::UiEventKind::Snapshot(Box::new(snapshot)),
         },
     );
+    // The settings UI rejects stale revisions. Check the tray on the main thread,
+    // since callbacks can be queued in a different order from the commits.
     let tray_app = app.clone();
-    let model = tray_view_model(&snapshot);
-    let _ = app.run_on_main_thread(move || apply_tray_view_model(&tray_app, model));
+    let _ = app.run_on_main_thread(move || {
+        let state = tray_app.state::<Arc<ShellState>>();
+        let current_revision = state.snapshots.latest().revision;
+        if current_revision == revision {
+            apply_tray_view_model(&tray_app, model);
+        }
+    });
 }
 
 fn autostart_state(app: &AppHandle) -> crate::status::AutostartState {
     crate::status::AutostartState {
         available: is_relocatable_install(),
         enabled: app.autolaunch().is_enabled().unwrap_or(false),
+    }
+}
+
+fn refresh_autostart(app: &AppHandle) {
+    let state = app.state::<Arc<ShellState>>();
+    if let Some(snapshot) = state.snapshots.refresh_autostart(|| autostart_state(app)) {
+        emit_snapshot(app, snapshot);
     }
 }
 
@@ -701,7 +710,7 @@ impl crate::controller::Paster for TauriPaster {
             }
             let method = {
                 let state = app.state::<Arc<ShellState>>();
-                let method = state.latest.lock().unwrap().settings.paste_method;
+                let method = state.snapshots.latest().settings.paste_method;
                 method
             };
             let _ = reply_tx
@@ -739,6 +748,12 @@ fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
             } else {
                 tracing::info!("window unfocused");
             }
+            if *focused {
+                // Focus alone may not publish a controller snapshot. Keep the
+                // plugin read off the event loop that delivers hotkeys.
+                let app = window.app_handle().clone();
+                tauri::async_runtime::spawn_blocking(move || refresh_autostart(&app));
+            }
         }
         _ => {}
     }
@@ -772,7 +787,7 @@ fn spawn_onboarding_poll(app: AppHandle) -> OnboardingPoll {
                 let Some(state) = app.try_state::<Arc<ShellState>>() else {
                     break;
                 };
-                if state.latest.lock().unwrap().onboarding.is_none() {
+                if state.snapshots.latest().onboarding.is_none() {
                     break;
                 }
                 state
@@ -796,13 +811,7 @@ fn spawn_controller_death_monitor(
                 if let Some(state) = app.try_state::<Arc<ShellState>>() {
                     if state.shutdown.is_running() {
                         tracing::info!(source = "controller death", "quit requested");
-                        let mut snapshot = state.latest.lock().unwrap().clone();
-                        snapshot.status.state = "disconnected";
-                        snapshot.status.level = "error";
-                        snapshot.status.phase = "failed";
-                        snapshot.status.message = Some("内部エラーが発生したため終了します".into());
-                        snapshot.status.detail = Some("controller stopped".into());
-                        TauriSink(app.clone()).publish(snapshot);
+                        emit_snapshot(&app, state.snapshots.controller_stopped());
                     }
                 }
                 crate::shutdown::begin_shutdown_with_code(&app, 1);
@@ -834,7 +843,7 @@ fn quit(app: AppHandle) {
 
 #[tauri::command]
 fn get_snapshot(state: tauri::State<'_, Arc<ShellState>>) -> crate::status::UiSnapshot {
-    state.latest.lock().unwrap().clone()
+    state.snapshots.latest().clone()
 }
 
 #[tauri::command]
@@ -890,12 +899,7 @@ fn set_launch_at_login(app: AppHandle, enabled: bool) -> Result<(), crate::statu
         code: "autostart_failed",
         message: format!("{error}"),
     })?;
-    let snapshot = {
-        let state = app.state::<Arc<ShellState>>();
-        let snapshot = state.latest.lock().unwrap().clone();
-        snapshot
-    };
-    publish_snapshot(&app, snapshot);
+    refresh_autostart(&app);
     Ok(())
 }
 
@@ -914,8 +918,12 @@ fn retry_bootstrap(app: AppHandle) -> Result<(), crate::status::UiError> {
     let outcome = bootstrap.label();
     tracing::info!(outcome, "bootstrap retried");
     if let crate::controller::BootstrapOutcome::ConfigError(error) = &bootstrap {
-        let snapshot = default_snapshot(&app, &settings, None, Some(error.clone()));
-        publish_snapshot(&app, snapshot);
+        let autostart = state.snapshots.latest().autostart.clone();
+        let snapshot = default_snapshot(autostart, &settings, None, Some(error.clone()));
+        let snapshot = state.snapshots.controller(snapshot);
+        state.stop_onboarding_poll();
+        drop(controller);
+        emit_snapshot(&app, snapshot);
         return Err(crate::status::UiError {
             code: error.code,
             message: error.message.clone(),
@@ -966,7 +974,7 @@ fn open_config(state: tauri::State<'_, Arc<ShellState>>) -> Result<(), crate::st
 fn open_transcript_dir(
     state: tauri::State<'_, Arc<ShellState>>,
 ) -> Result<(), crate::status::UiError> {
-    let path = state.latest.lock().unwrap().settings.transcript_dir.clone();
+    let path = state.snapshots.latest().settings.transcript_dir.clone();
     std::fs::create_dir_all(&path).map_err(|error| crate::status::UiError {
         code: "create_failed",
         message: format!("記録フォルダを作成できませんでした: {error}"),
@@ -1049,7 +1057,7 @@ async fn retry_download(
 
 #[tauri::command]
 fn list_history(state: tauri::State<'_, Arc<ShellState>>) -> Vec<crate::history::HistoryEntry> {
-    state.latest.lock().unwrap().history.clone()
+    state.snapshots.latest().history.clone()
 }
 
 #[tauri::command]

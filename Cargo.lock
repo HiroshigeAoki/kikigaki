@@ -2327,7 +2327,6 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tempfile",
  "tokio",
- "toml 1.1.4+spec-1.1.0",
  "toml_edit 0.22.22",
  "tracing",
  "tracing-appender",

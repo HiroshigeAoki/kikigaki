@@ -19,6 +19,7 @@ pub fn run() -> anyhow::Result<()> {
     init_logging()?;
     let (client, cmd_rx, hotkey, hotkey_rx) = crate::controller::client_channels();
     let setup_client = client;
+    let setup_hotkey = hotkey.clone();
     let shortcuts = Arc::new(Mutex::new(HashMap::<HotkeyKey, Shortcut>::new()));
     let handler_shortcuts = Arc::clone(&shortcuts);
 
@@ -56,6 +57,7 @@ pub fn run() -> anyhow::Result<()> {
                     app,
                     setup_client,
                     cmd_rx,
+                    setup_hotkey,
                     hotkey_rx,
                     process_started_at,
                     shortcuts,
@@ -117,6 +119,7 @@ fn setup(
     app: &mut tauri::App,
     client: crate::controller::ControllerClient,
     cmd_rx: std::sync::mpsc::Receiver<crate::controller::ControllerCmd>,
+    hotkey: crate::controller::HotkeySender,
     hotkey_rx: std::sync::mpsc::Receiver<crate::controller::HotkeyEdge>,
     process_started_at: Instant,
     shortcuts: Arc<Mutex<HashMap<HotkeyKey, Shortcut>>>,
@@ -157,7 +160,7 @@ fn setup(
                 bootstrap_error.clone(),
             )),
             revision: std::sync::atomic::AtomicU64::new(0),
-            window_focused: std::sync::atomic::AtomicBool::new(false),
+            hotkey,
             client,
             controller: Mutex::new(None),
             controller_ports: Mutex::new(Some(ControllerPorts { cmd_rx, hotkey_rx })),
@@ -176,6 +179,11 @@ fn setup(
         let _ = window.set_focus();
         tracing::info!(reason = "bootstrap", "window shown");
     }
+    // Initial focus events may precede ShellState registration.
+    let state = handle.state::<Arc<ShellState>>();
+    if let Ok(focused) = window.is_focused() {
+        state.hotkey.set_window_focused(focused);
+    }
     if matches!(
         &bootstrap,
         crate::controller::BootstrapOutcome::ConfigError(_)
@@ -183,7 +191,6 @@ fn setup(
         return Ok(());
     }
 
-    let state = handle.state::<Arc<ShellState>>();
     let mut controller = state.controller.lock().unwrap();
     start_controller(&handle, bootstrap, settings, capabilities, &mut controller)
         .map_err(std::io::Error::other)?;
@@ -515,8 +522,13 @@ fn build_tray(app: &tauri::App, handle: &AppHandle) -> tauri::Result<()> {
                     let visible = window.is_visible().unwrap_or(false);
                     let focused = window.is_focused().unwrap_or(false);
                     if visible && focused {
-                        let _ = window.hide();
-                        tracing::info!(source = "tray click", "window hidden");
+                        if window.hide().is_ok() {
+                            tray_handle
+                                .state::<Arc<ShellState>>()
+                                .hotkey
+                                .set_window_focused(false);
+                            tracing::info!(source = "tray click", "window hidden");
+                        }
                     } else {
                         let _ = window.show();
                         let _ = window.set_focus();
@@ -565,7 +577,7 @@ fn tray_view_model(snapshot: &crate::status::UiSnapshot) -> TrayViewModel {
 pub(crate) struct ShellState {
     pub(crate) latest: Mutex<crate::status::UiSnapshot>,
     revision: std::sync::atomic::AtomicU64,
-    window_focused: std::sync::atomic::AtomicBool,
+    hotkey: crate::controller::HotkeySender,
     pub(crate) client: crate::controller::ControllerClient,
     pub(crate) controller: Mutex<
         Option<(
@@ -713,27 +725,18 @@ fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
     match event {
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
-            let _ = window.hide();
-            tracing::info!(source = "window close", "window hidden");
-            state
-                .window_focused
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-            state
-                .client
-                .send(crate::controller::ControllerCmd::SetWindowFocused(false));
+            if window.hide().is_ok() {
+                state.hotkey.set_window_focused(false);
+                tracing::info!(source = "window close", "window hidden");
+            }
         }
         WindowEvent::Focused(focused) => {
+            state.hotkey.set_window_focused(*focused);
             if *focused {
                 tracing::info!("window focused");
             } else {
                 tracing::info!("window unfocused");
             }
-            state
-                .window_focused
-                .store(*focused, std::sync::atomic::Ordering::SeqCst);
-            state
-                .client
-                .send(crate::controller::ControllerCmd::SetWindowFocused(*focused));
         }
         _ => {}
     }

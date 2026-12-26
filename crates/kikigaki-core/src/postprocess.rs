@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -11,6 +12,11 @@ use crate::text::{strip_engine_punct, strip_trailing_period};
 
 /// Adds punctuation to transcription text.
 pub trait Punctuator: Send {
+    /// Whether the model is already in memory, independent of its files.
+    fn is_loaded(&self) -> bool {
+        true
+    }
+
     /// Returns punctuated text or an error that leaves the pipeline input unchanged.
     fn punctuate(&mut self, text: &str) -> anyhow::Result<String>;
 }
@@ -19,6 +25,10 @@ pub trait Punctuator: Send {
 pub struct NoopPunctuator;
 
 impl Punctuator for NoopPunctuator {
+    fn is_loaded(&self) -> bool {
+        false
+    }
+
     fn punctuate(&mut self, text: &str) -> anyhow::Result<String> {
         Ok(text.to_owned())
     }
@@ -46,6 +56,10 @@ impl LazyPunctuator {
 }
 
 impl Punctuator for LazyPunctuator {
+    fn is_loaded(&self) -> bool {
+        self.loaded.is_some()
+    }
+
     fn punctuate(&mut self, text: &str) -> anyhow::Result<String> {
         if self.failed {
             return Ok(text.to_owned());
@@ -68,25 +82,30 @@ impl Punctuator for LazyPunctuator {
     }
 }
 
+/// Both files must be present before the runtime loader can try Mojicast.
+pub fn mojicast_files_present(models_dir: &std::path::Path) -> bool {
+    let dir = models_dir.join("mojicast-punct");
+    dir.join("punct_bert.int8.onnx").is_file() && dir.join("vocab.txt").is_file()
+}
+
 /// Loads installed mojicast eagerly, or waits for both model files before trying the loader.
 /// Eager load failures are propagated. Missing files are checked again on each request;
-/// a deferred load failure warns once and passes text through without further retries.
+/// a deferred load failure with both files still present disables retries.
 pub fn optional_mojicast_punctuator(
     models_dir: std::path::PathBuf,
     mut loader: impl FnMut() -> anyhow::Result<Box<dyn Punctuator>> + Send + 'static,
 ) -> anyhow::Result<Box<dyn Punctuator>> {
-    let installed = move || {
-        let dir = models_dir.join("mojicast-punct");
-        dir.join("punct_bert.int8.onnx").is_file() && dir.join("vocab.txt").is_file()
-    };
-    if installed() {
+    if mojicast_files_present(&models_dir) {
         return loader();
     }
     Ok(Box::new(LazyPunctuator::new(Box::new(move || {
-        if !installed() {
+        if !mojicast_files_present(&models_dir) {
             return Ok(None);
         }
-        loader().map(Some)
+        match loader() {
+            Err(_) if !mojicast_files_present(&models_dir) => Ok(None),
+            result => result.map(Some),
+        }
     }))))
 }
 
@@ -243,6 +262,7 @@ enum Work {
 
 /// Dedicated ordered worker that owns a post-processing pipeline.
 pub struct PostprocessWorker {
+    punctuator_loaded: Arc<AtomicBool>,
     tx: Option<Sender<Work>>,
     rx: Receiver<ProcessedFinal>,
     done_rx: Receiver<()>,
@@ -260,6 +280,8 @@ impl PostprocessWorker {
         let (tx, work_rx) = mpsc::channel();
         let (result_tx, rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let punctuator_loaded = Arc::new(AtomicBool::new(pipeline.punctuator.is_loaded()));
+        let loaded = Arc::clone(&punctuator_loaded);
         let worker = thread::Builder::new()
             .name("postprocess".into())
             .spawn(move || {
@@ -281,6 +303,7 @@ impl PostprocessWorker {
                         } => {
                             pipeline.settings = settings;
                             let processed = pipeline.run(&text);
+                            loaded.store(pipeline.punctuator.is_loaded(), Ordering::Relaxed);
                             if result_tx
                                 .send(ProcessedFinal {
                                     gen,
@@ -314,11 +337,17 @@ impl PostprocessWorker {
             })
             .expect("spawn post-processing worker");
         Self {
+            punctuator_loaded,
             tx: Some(tx),
             rx,
             done_rx,
             worker: Some(worker),
         }
+    }
+
+    /// Includes both eager loading at spawn and subsequent lazy loads.
+    pub fn punctuator_loaded(&self) -> bool {
+        self.punctuator_loaded.load(Ordering::Relaxed)
     }
 
     /// Submits one engine final for ordered post-processing.
@@ -493,6 +522,29 @@ mod tests {
             assert_eq!(punct.punctuate(text).unwrap(), text);
         }
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn optional_mojicast_retries_when_file_disappears_during_lazy_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = dir.path().join("mojicast-punct");
+        std::fs::create_dir(&model).unwrap();
+        let vocab = model.join("vocab.txt");
+        let mut first = true;
+        let mut punct = optional_mojicast_punctuator(dir.path().to_owned(), move || {
+            if first {
+                first = false;
+                std::fs::remove_file(&vocab).unwrap();
+                bail!("vocabulary disappeared");
+            }
+            Ok(Box::new(RecordingPunctuator(Default::default())))
+        })
+        .unwrap();
+        std::fs::write(model.join("punct_bert.int8.onnx"), "").unwrap();
+        std::fs::write(model.join("vocab.txt"), "").unwrap();
+        assert_eq!(punct.punctuate("一").unwrap(), "一");
+        std::fs::write(model.join("vocab.txt"), "").unwrap();
+        assert_eq!(punct.punctuate("二").unwrap(), "二。");
     }
 
     #[test]

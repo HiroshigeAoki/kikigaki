@@ -35,7 +35,7 @@ python3 scripts/transcript-terms/terms.py summarize \
 
 A missing terms file starts an empty term collection. `approve` with a
 `suggested_to` of `=keep` registers a keep word. Other approved targets append a
-variant to an existing term or create a new term. Unmarked rows are ignored.
+variant to an existing term or create a new term. Unmarked rows are ignored; any other decision value is an error.
 `build` protects handwritten output; use `--force` only to intentionally replace it.
 The optional `--haas-since` labels non-Whisper records at or after that timestamp
 as Haas; earlier records (or all non-Whisper records without it) are Reazon.

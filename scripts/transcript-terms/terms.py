@@ -7,6 +7,7 @@ import contextlib
 import csv
 import io
 import json
+import os
 import re
 import sys
 import tempfile
@@ -19,6 +20,7 @@ from collections import Counter
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
 
 def candidate(token, kind='new', target='', decision=''):
@@ -142,12 +144,26 @@ def array(values):
     return '[' + ', '.join(quote(v) for v in sorted(values)) + ']'
 
 
+def private_write(path, text):
+    # Replace the file a symlink points to, not the link. mkstemp creates 0600.
+    path = Path(os.path.realpath(path))
+    descriptor, name = tempfile.mkstemp(prefix='.' + path.name + '-', dir=path.parent)
+    try:
+        with os.fdopen(descriptor, 'w', encoding='utf-8', newline='') as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
 def save_terms(path, terms, keeps):
     validate(terms, keeps)
     blocks = [f'[[term]]\nto = {quote(t)}\nvariants = {array(v)}\n'
               for t, v in sorted(terms.items())]
     blocks += [f'[[keep]]\nword = {quote(w)}\n' for w in sorted(keeps)]
-    path.write_text('\n'.join(blocks), encoding='utf-8')
+    private_write(path, '\n'.join(blocks))
 
 
 def timestamp(value):
@@ -227,13 +243,14 @@ def write_tsv(path, rows):
     if path is None:
         write(sys.stdout)
     else:
-        with path.open('w', encoding='utf-8', newline='') as stream:
-            write(stream)
+        buffer = io.StringIO()
+        write(buffer)
+        private_write(path, buffer.getvalue())
 
 
 def approve(rows, path):
     terms, keeps = load_terms(path)
-    for row in rows:
+    for number, row in enumerate(rows, 2):
         token, target, decision = row['token'], row['suggested_to'], row['decision']
         if decision == 'keep' or (decision == 'approve' and target == '=keep'):
             keeps.add(nonempty(token, 'token'))
@@ -245,6 +262,8 @@ def approve(rows, path):
             variants = terms.setdefault(target, [])
             if token not in variants:
                 variants.append(token)
+        elif decision:
+            raise TermError(f'candidate row {number}: unknown decision; use approve or keep')
     save_terms(path, terms, keeps)
 
 
@@ -256,7 +275,7 @@ def build(terms_path, out, force):
                 raise TermError(f'{out}: refusing to overwrite a file without the generated header; use --force')
     blocks = [f'[[rule]]\nfrom = {array(v)}\nto = {quote(t)}\nwhole_word = true\n'
               for t, v in sorted(terms.items())]
-    out.write_text(HEADER + '\n\n' + '\n'.join(blocks), encoding='utf-8')
+    private_write(out, HEADER + '\n\n' + '\n'.join(blocks))
 
 
 def request_json(url, timeout, body=None):
@@ -450,6 +469,58 @@ class SelfTests(unittest.TestCase):
         self.assertTrue(all(r['whole_word'] for r in rules))
         build(terms, out, False)
         self.assertEqual(out.read_bytes(), first)
+
+    def test_private_outputs_are_0600(self):
+        previous = os.umask(0o022)
+        self.addCleanup(os.umask, previous)
+        terms, tsv, rules = (self.root / n for n in ('t.toml', 'c.tsv', 'r.toml'))
+        save_terms(terms, {'A': ['エー']}, set())
+        write_tsv(tsv, [candidate('エー')])
+        build(terms, rules, False)
+        for path in (terms, tsv, rules):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600, path.name)
+
+    def test_failed_write_keeps_the_existing_file(self):
+        terms, tsv, rules = (self.root / n for n in ('t.toml', 'c.tsv', 'r.toml'))
+        save_terms(terms, {'A': ['エー']}, set())
+        write_tsv(tsv, [candidate('エー')])
+        build(terms, rules, False)
+        writes = [(terms, lambda: save_terms(terms, {'B': ['ビー']}, set())),
+                  (tsv, lambda: write_tsv(tsv, [candidate('ビー')])),
+                  (rules, lambda: build(self.root / 'none.toml', rules, False))]
+        names = sorted(self.root.iterdir())
+        for path, rewrite in writes:
+            with self.subTest(path=path.name):
+                before = path.read_bytes()
+                with mock.patch('os.fsync', side_effect=OSError('disk full')):
+                    with self.assertRaises(OSError):
+                        rewrite()
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(sorted(self.root.iterdir()), names)
+
+    def test_rewrite_goes_through_a_symlink(self):
+        target, link = self.root / 'target.toml', self.root / 'link.toml'
+        save_terms(target, {'A': ['エー']}, set())
+        link.symlink_to(target)
+        save_terms(link, {'B': ['ビー']}, set())
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(load_terms(target), ({'B': ['ビー']}, set()))
+
+    def test_unknown_decision_is_rejected(self):
+        path = self.root / 'terms.toml'
+        for decision in ('Approve', 'approved', 'keep '):
+            with self.subTest(decision=decision):
+                with self.assertRaisesRegex(TermError, '^candidate row 2: unknown decision'):
+                    approve([candidate('ツール', 'new', 'Tool', decision)], path)
+                self.assertFalse(path.exists())
+
+    def test_variant_row_requires_an_existing_target(self):
+        path = self.root / 'terms.toml'
+        save_terms(path, {'Backlog': ['バックログ']}, set())
+        before = path.read_bytes()
+        with self.assertRaisesRegex(TermError, '^variant target does not exist$'):
+            approve([candidate('バックローグ', 'variant', 'Baklog', 'approve')], path)
+        self.assertEqual(path.read_bytes(), before)
 
     def test_summarize(self):
         path = self.root / 'replay.jsonl'

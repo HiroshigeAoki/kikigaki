@@ -124,27 +124,6 @@ impl Rules {
         Self::index(rules)
     }
 
-    /// Validates and indexes an already-parsed learned-rule candidate.
-    pub fn from_learned_checked(rules: Vec<Rule>) -> anyhow::Result<Self> {
-        let mut owners = HashMap::<&str, usize>::new();
-        for (rule_index, rule) in rules.iter().enumerate() {
-            if rule.from.is_empty() {
-                bail!("learned rule {rule_index} has no source strings");
-            }
-            for from in &rule.from {
-                if from.is_empty() {
-                    bail!("replacement source strings must not be empty");
-                }
-                if let Some(previous) = owners.insert(from, rule_index) {
-                    if previous != rule_index {
-                        bail!("duplicate replacement source {from:?} across rules");
-                    }
-                }
-            }
-        }
-        Ok(Self::index(rules))
-    }
-
     fn index(rules: Vec<Rule>) -> Self {
         let mut ordered = Vec::new();
         for (rule_index, rule) in rules.iter().enumerate() {
@@ -346,7 +325,7 @@ to = "X"
             let serialized = toml::to_string(&rule).unwrap();
             assert_eq!(serialized.contains("whole_word"), flag);
             assert_eq!(toml::from_str::<Rule>(&serialized).unwrap(), rule);
-            let base = Rules::from_learned_checked(vec![rule]).unwrap();
+            let base = Rules::parse(&format!("[[rule]]\n{serialized}")).unwrap();
             assert_eq!(
                 Rules::merge(&base, &Rules::default()).apply("uatx"),
                 if flag { "uatx" } else { "UATx" }
@@ -482,30 +461,8 @@ to = "X"
     }
 
     #[test]
-    fn from_learned_checked_rejects_an_empty_from_string() {
-        let rules = vec![Rule {
-            from: vec!["".into()],
-            to: "x".into(),
-            whole_word: false,
-        }];
-        assert!(Rules::from_learned_checked(rules).is_err());
-    }
-
-    #[test]
-    fn from_learned_checked_rejects_duplicate_sources_across_rules() {
-        let rules = vec![
-            Rule {
-                from: vec!["a".into()],
-                to: "1".into(),
-                whole_word: false,
-            },
-            Rule {
-                from: vec!["a".into()],
-                to: "2".into(),
-                whole_word: false,
-            },
-        ];
-        assert!(Rules::from_learned_checked(rules).is_err());
+    fn rejects_an_empty_from_string() {
+        assert!(Rules::parse("[[rule]]\nfrom = [\"\"]\nto = \"x\"\n").is_err());
     }
 
     #[test]

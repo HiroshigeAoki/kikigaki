@@ -7,7 +7,6 @@
 
 pub mod controller;
 pub mod history;
-pub mod learned;
 pub mod settings;
 mod shutdown;
 pub mod status;

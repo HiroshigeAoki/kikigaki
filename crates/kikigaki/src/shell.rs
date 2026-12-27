@@ -441,7 +441,6 @@ struct TauriPostprocessFactory {
 impl crate::controller::PostprocessFactory for TauriPostprocessFactory {
     fn build(
         &self,
-        learned: Arc<kikigaki_core::replace::Rules>,
         builtin_enabled: bool,
         load_punctuator: bool,
         waker: Option<kikigaki_core::engine::Waker>,
@@ -483,7 +482,6 @@ impl crate::controller::PostprocessFactory for TauriPostprocessFactory {
                     kikigaki_core::postprocess::PostprocessSettings::default(),
                     Arc::clone(&self.builtin),
                     builtin_enabled,
-                    learned,
                 ),
                 waker,
             ),

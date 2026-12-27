@@ -101,16 +101,19 @@ record_one() {
     FFPID=$pid
     IFS= read -r -s -n 1 _ < /dev/tty || true
     kill -INT "$pid" 2>/dev/null || true
-    local waited=0
+    local waited=0 killed=0
     while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 20 ]; do
       sleep 0.1; waited=$((waited + 1))
     done
     if kill -0 "$pid" 2>/dev/null; then
       echo '  (ffmpegが応答しないため強制終了 — マイク許可ダイアログが出ていないか確認してください)'
       kill -KILL "$pid" 2>/dev/null || true
+      killed=1
     fi
     wait "$pid" 2>/dev/null || true
     FFPID=""
+    # A killed ffmpeg leaves a playable file with its end missing.
+    if [ "$killed" -eq 1 ]; then rm -f "$tmp"; echo '  録音が途中で切れています — やり直します'; continue; fi
     if [ ! -s "$tmp" ]; then echo '  録音失敗(空ファイル)— やり直します'; continue; fi
     local dur vol
     dur=$(ffprobe -hide_banner -v error -show_entries format=duration -of csv=p=0 "$tmp" 2>/dev/null || echo "0")

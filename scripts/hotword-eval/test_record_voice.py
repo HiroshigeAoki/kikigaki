@@ -1,10 +1,17 @@
 """Exercise recorder output setup without a microphone or controlling terminal."""
 
+import os
+import pty
+import select
 import shutil
+import signal
 import stat
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
+import wave
 from pathlib import Path
 
 
@@ -123,6 +130,116 @@ echo "$2" | sed -e 's/%u/{owner}/' -e 's/%Mp/{special}/' -e 's/%Lp/700/'
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, expected)
                 self.assertFalse((self.cwd / "unused").exists())
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash is unavailable")
+class RecordingTests(unittest.TestCase):
+    """Drive the recording loop through a pseudo-terminal with a fake microphone."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        (self.root / "input.tsv").write_text("a1\tspoken\n")
+        self.out = self.root / "wavs"
+        self.ready = self.root / "ready"
+        self.output = b""
+
+    def start(self, on_start, on_interrupt):
+        ffmpeg = self.bin / "ffmpeg"
+        ffmpeg.write_text(f"""#!{sys.executable}
+import signal, sys, wave
+from pathlib import Path
+out = sys.argv[-1]
+def write():
+    with wave.open(out, 'wb') as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(16000)
+        w.writeframes(bytes(32000))
+if 'avfoundation' in sys.argv:
+    signal.signal(signal.SIGINT, {on_interrupt})
+    {on_start}
+    Path({str(self.ready)!r}).touch()
+    while True: signal.pause()
+print('max_volume: -3.0 dB', file=sys.stderr)
+""")
+        ffprobe = self.bin / "ffprobe"
+        ffprobe.write_text("#!/bin/sh\necho 1.0\n")
+        for tool in (ffmpeg, ffprobe):
+            tool.chmod(0o700)
+        script = Path(__file__).resolve().with_name("record-voice.sh")
+        env = {"PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.root)}
+        pid, self.fd = pty.fork()
+        if pid == 0:
+            os.execvpe("bash", ["bash", str(script), "--manifest", str(self.root / "input.tsv"),
+                                "--out", str(self.out)], env)
+        self.pid = pid
+        self.addCleanup(self.stop)
+
+    def stop(self):
+        if self.pid:
+            os.kill(self.pid, signal.SIGKILL)
+            os.waitpid(self.pid, 0)
+        os.close(self.fd)
+
+    def wait_for(self, text):
+        deadline = time.monotonic() + 15
+        while text.encode() not in self.output:
+            self.assertLess(time.monotonic(), deadline, f"timeout waiting for {text!r}: {self.output!r}")
+            if select.select([self.fd], [], [], 0.1)[0]:
+                try:
+                    chunk = os.read(self.fd, 4096)
+                except OSError:
+                    chunk = b""
+                self.assertTrue(chunk, f"exited before {text!r}: {self.output!r}")
+                self.output += chunk
+        seen, _, self.output = self.output.partition(text.encode())
+        return seen.decode(errors="replace")
+
+    def record_take(self):
+        self.wait_for("スキップ...")
+        os.write(self.fd, b" ")
+        self.wait_for("録音中")
+        deadline = time.monotonic() + 15
+        while not self.ready.exists():
+            self.assertLess(time.monotonic(), deadline, "fake ffmpeg did not start")
+            time.sleep(0.01)
+        os.write(self.fd, b" ")
+
+    def finish(self):
+        self.wait_for("完了")
+        # Drain to EOF: a pty child can block at exit on unread output.
+        while select.select([self.fd], [], [], 5)[0]:
+            try:
+                if not os.read(self.fd, 4096):
+                    break
+            except OSError:
+                break
+        os.waitpid(self.pid, 0)
+        self.pid = 0
+
+    def test_kept_take_is_saved(self):
+        self.start("", "lambda *_: (write(), sys.exit(0))")
+        self.record_take()
+        self.wait_for("[q]終了")
+        os.write(self.fd, b"k")
+        self.finish()
+        with wave.open(str(self.out / "a1.wav")) as take:
+            self.assertEqual(take.getnframes(), 16000)
+
+    def test_killed_take_is_rejected_and_keeps_the_earlier_recording(self):
+        self.out.mkdir(mode=0o700)
+        (self.out / "a1.wav").write_bytes(b"earlier take")
+        self.start("write()", "signal.SIG_IGN")
+        self.record_take()
+        before_retry = self.wait_for("スキップ...")
+        self.assertIn("やり直します", before_retry)
+        self.assertNotIn("[k]採用", before_retry)
+        os.write(self.fd, b"s")
+        self.finish()
+        self.assertEqual((self.out / "a1.wav").read_bytes(), b"earlier take")
+        self.assertFalse((self.out / ".take.wav").exists())
 
 
 if __name__ == "__main__":

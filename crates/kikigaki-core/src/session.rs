@@ -95,6 +95,8 @@ pub struct Session {
     state: State,
     t_press: Option<Instant>,
     t_release: Option<Instant>,
+    /// Last sign of engine progress since release; the final timeout counts from here.
+    final_wait_from: Option<Instant>,
     pending: VecDeque<PendingRow>,
     gen: u64,
     cfg: SessionConfig,
@@ -107,6 +109,7 @@ impl Session {
             state: State::Disconnected,
             t_press: None,
             t_release: None,
+            final_wait_from: None,
             pending: VecDeque::new(),
             gen: 0,
             cfg,
@@ -146,6 +149,7 @@ impl Session {
             }
             (State::Recording, Input::Released) => {
                 self.t_release = Some(now);
+                self.final_wait_from = Some(now);
                 self.state = State::Finalizing;
                 vec![
                     Output::StopMic,
@@ -173,9 +177,8 @@ impl Session {
                 self.handle_final(final_event, now)
             }
             (State::Finalizing, Input::Tick)
-                if self.t_release.is_some_and(|release| {
-                    now.checked_duration_since(release).unwrap_or_default()
-                        >= self.cfg.final_timeout
+                if self.final_wait_from.is_some_and(|from| {
+                    now.checked_duration_since(from).unwrap_or_default() >= self.cfg.final_timeout
                 }) =>
             {
                 self.finish_timeout()
@@ -197,6 +200,11 @@ impl Session {
             (State::Disconnected, Input::Engine(Event::Ready { .. })) => {
                 self.state = State::Idle;
                 vec![Output::SetState(State::Idle)]
+            }
+            // The engine finished loading and only now starts on the queued audio.
+            (State::Finalizing, Input::Engine(Event::Ready { .. })) => {
+                self.final_wait_from = Some(now);
+                Vec::new()
             }
             (State::Idle, Input::Engine(Event::Final(final_event))) => {
                 tracing::debug!(
@@ -245,11 +253,15 @@ impl Session {
             self.pending.push_back(PendingRow { row, t_final: now });
             vec![Output::Paste(text)]
         };
-        if self.state == State::Finalizing && final_event.terminal {
-            self.state = State::Idle;
-            self.t_press = None;
-            self.t_release = None;
-            outputs.push(Output::SetState(State::Idle));
+        if self.state == State::Finalizing {
+            if final_event.terminal {
+                self.state = State::Idle;
+                self.t_press = None;
+                self.t_release = None;
+                outputs.push(Output::SetState(State::Idle));
+            } else {
+                self.final_wait_from = Some(now);
+            }
         }
         outputs
     }
@@ -961,5 +973,56 @@ mod tests {
     fn session_is_send() {
         fn assert_send<T: Send>() {}
         assert_send::<Session>();
+    }
+
+    #[test]
+    fn a_segment_after_release_extends_the_wait_for_the_tail() {
+        let mut session = session();
+        let pressed = Instant::now();
+        let released = pressed + Duration::from_millis(1_000);
+        session.handle(Input::Pressed, pressed);
+        session.handle(local_release(), released);
+
+        let mut first = final_event("一文目");
+        if let Event::Final(event) = &mut first {
+            event.terminal = false;
+        }
+        session.handle(
+            Input::Engine(first),
+            released + Duration::from_millis(2_900),
+        );
+        assert!(session
+            .handle(Input::Tick, released + Duration::from_millis(3_100))
+            .is_empty());
+        assert_eq!(
+            session.handle(
+                Input::Engine(final_event("二文目")),
+                released + Duration::from_millis(3_200),
+            ),
+            vec![
+                Output::Paste("二文目".into()),
+                Output::SetState(State::Idle)
+            ]
+        );
+    }
+
+    #[test]
+    fn engine_ready_while_finalizing_restarts_the_wait() {
+        let mut session = session();
+        let pressed = Instant::now();
+        let released = pressed + Duration::from_millis(1_000);
+        session.handle(Input::Pressed, pressed);
+        session.handle(local_release(), released);
+
+        let ready = released + Duration::from_millis(5_000);
+        assert!(session
+            .handle(Input::Engine(Event::Ready { sr: 16_000 }), ready)
+            .is_empty());
+        assert!(session
+            .handle(Input::Tick, ready + Duration::from_millis(2_900))
+            .is_empty());
+        assert!(session
+            .handle(Input::Tick, ready + Duration::from_millis(3_000))
+            .contains(&Output::SetState(State::Idle)));
     }
 }

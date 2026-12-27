@@ -428,11 +428,18 @@ fn run(
         controller.handle_startup_events(&mut outputs);
         controller.handle_engine_messages(&mut outputs);
         controller.handle_postprocess_events(&mut outputs);
-        outputs.extend(
-            controller
-                .session
-                .handle(Input::Tick, controller.clock.now()),
-        );
+        // A reloading engine queues the audio; its wait for the final starts at Ready.
+        let engine_loading = controller
+            .supervisor
+            .as_ref()
+            .is_some_and(|supervisor| supervisor.phase() == EnginePhase::Starting);
+        if !engine_loading {
+            outputs.extend(
+                controller
+                    .session
+                    .handle(Input::Tick, controller.clock.now()),
+            );
+        }
         controller.execute_outputs(std::mem::take(&mut outputs));
         controller.publish_if_changed();
     }
@@ -5305,5 +5312,39 @@ mod tests {
         );
         let snapshot = wait_snapshot(&harness, |snapshot| snapshot.bootstrap_error.is_some());
         assert_eq!(snapshot.bootstrap_error.unwrap().message, "bad config");
+    }
+
+    #[test]
+    fn dictation_during_a_dictionary_reload_survives_a_slow_model_load() {
+        let harness = ready_harness();
+        harness
+            .engine(EngineKind::Local)
+            .plans
+            .lock()
+            .unwrap()
+            .push_back(FakeEngineBuild::Pending);
+        apply_builtin(&harness, true);
+        wait_for_builds(&harness, 2);
+
+        harness
+            .hotkey
+            .send(HotkeyEdge::Pressed(HotkeyKey::Standard));
+        wait_snapshot(&harness, |s| s.status.state == "recording");
+        harness
+            .hotkey
+            .send(HotkeyEdge::Released(HotkeyKey::Standard));
+        wait_snapshot(&harness, |s| s.status.state == "finalizing");
+
+        // Longer than the default final_timeout_ms of 3000.
+        thread::sleep(Duration::from_millis(3_300));
+        harness.engine(EngineKind::Local).send(EngineMsg::Ready);
+        harness
+            .engine(EngineKind::Local)
+            .send(final_message(1, "おはよう"));
+        harness.client.wake();
+        assert!(
+            poll(|| !harness.pastes.attempts.lock().unwrap().is_empty()),
+            "the dictation was dropped"
+        );
     }
 }

@@ -182,7 +182,7 @@ impl SettingsCoordinator {
                 code: "invalid_hotkey",
                 message,
             })?;
-            document["hotkey"] = toml_edit::value(chord.as_str());
+            set_value(&mut document["hotkey"], chord.as_str());
             candidate.hotkey = chord.clone();
         }
         if let Some(model) = patch.asr_model {
@@ -193,17 +193,7 @@ impl SettingsCoordinator {
                 AsrModel::Haas => "haas",
                 AsrModel::ReazonSpeech => "reazonspeech",
             };
-            // Mutating the value retains inline comments and surrounding whitespace.
-            if let Some(value) = document["asr"]
-                .get_mut("model")
-                .and_then(toml_edit::Item::as_value_mut)
-            {
-                let decor = value.decor().clone();
-                *value = toml_edit::Value::from(spelling);
-                *value.decor_mut() = decor;
-            } else {
-                document["asr"]["model"] = toml_edit::value(spelling);
-            }
+            set_value(&mut document["asr"]["model"], spelling);
             candidate.asr.model = model;
         }
         if let Some(setting) = patch.punctuation {
@@ -215,8 +205,8 @@ impl SettingsCoordinator {
             if !document.contains_key("punct") {
                 document["punct"] = toml_edit::table();
             }
-            document["punct"]["enabled"] = toml_edit::value(enabled);
-            document["strip_trailing_period"] = toml_edit::value(strip);
+            set_value(&mut document["punct"]["enabled"], enabled);
+            set_value(&mut document["strip_trailing_period"], strip);
             candidate.punct.enabled = if enabled {
                 PunctEnabled::On
             } else {
@@ -225,15 +215,15 @@ impl SettingsCoordinator {
             candidate.strip_trailing_period = strip;
         }
         if let Some(strip) = patch.strip_trailing_period {
-            document["strip_trailing_period"] = toml_edit::value(strip);
+            set_value(&mut document["strip_trailing_period"], strip);
             candidate.strip_trailing_period = strip;
         }
         if let Some(enabled) = patch.builtin_replace_dict {
-            document["builtin_replace_dict"] = toml_edit::value(enabled);
+            set_value(&mut document["builtin_replace_dict"], enabled);
             candidate.builtin_replace_dict = enabled;
         }
         if let Some(enabled) = patch.transcript_log {
-            document["transcript_log"] = toml_edit::value(enabled);
+            set_value(&mut document["transcript_log"], enabled);
             candidate.transcript_log = enabled;
         }
 
@@ -257,10 +247,24 @@ impl SettingsCoordinator {
     }
 }
 
+/// Mutating an existing value retains inline comments and surrounding whitespace.
+fn set_value(item: &mut toml_edit::Item, new: impl Into<toml_edit::Value>) {
+    if let Some(value) = item.as_value_mut() {
+        let decor = value.decor().clone();
+        *value = new.into();
+        *value.decor_mut() = decor;
+    } else {
+        *item = toml_edit::value(new);
+    }
+}
+
 pub fn atomic_write(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     use anyhow::Context;
     use std::io::Write;
 
+    // Renaming over a symlink would replace the link and leave the linked file stale.
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path = resolved.as_path();
     let directory = path
         .parent()
         .ok_or_else(|| anyhow::anyhow!("path has no parent directory"))?;
@@ -1039,5 +1043,83 @@ mod tests {
         assert!(parse_chord("Space").is_err());
         assert!(parse_chord("Alt+Space").is_ok());
         assert!(parse_chord(&"Alt+".repeat(20)).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn apply_writes_through_a_symlinked_config() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("dotfiles.toml");
+        let path = temp.path().join("config.toml");
+        std::fs::write(&target, "hotkey = \"Alt+Space\"\n").unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let caps = Capabilities {
+            punct: true,
+            remote_engine: false,
+        };
+        let mut settings = SettingsCoordinator::load(path.clone(), caps).unwrap();
+        settings
+            .apply(SettingsPatch {
+                transcript_log: Some(true),
+                ..SettingsPatch::default()
+            })
+            .unwrap();
+        assert!(std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(std::fs::read_to_string(&target)
+            .unwrap()
+            .contains("transcript_log = true"));
+    }
+
+    #[test]
+    fn apply_keeps_the_inline_comment_of_the_changed_line() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "hotkey = \"Alt+Space\" # why this key\ntranscript_log = false # private\n[punct]\nenabled = true # wanted\n",
+        )
+        .unwrap();
+        let caps = Capabilities {
+            punct: true,
+            remote_engine: false,
+        };
+        let mut settings = SettingsCoordinator::load(path.clone(), caps).unwrap();
+        settings
+            .apply(SettingsPatch {
+                hotkey: Some("Cmd+Space".into()),
+                transcript_log: Some(true),
+                punctuation: Some(PunctSetting::Off),
+                ..SettingsPatch::default()
+            })
+            .unwrap();
+        let saved = std::fs::read_to_string(path).unwrap();
+        for comment in ["# why this key", "# private", "# wanted"] {
+            assert!(saved.contains(comment), "{saved}");
+        }
+    }
+
+    #[test]
+    fn punctuation_choice_survives_a_reload() {
+        let caps = Capabilities {
+            punct: true,
+            remote_engine: false,
+        };
+        for setting in [PunctSetting::Off, PunctSetting::On, PunctSetting::OnStrip] {
+            let temp = tempfile::tempdir().unwrap();
+            let path = temp.path().join("config.toml");
+            let mut settings = SettingsCoordinator::load(path.clone(), caps).unwrap();
+            let applied = settings
+                .apply(SettingsPatch {
+                    punctuation: Some(setting),
+                    ..SettingsPatch::default()
+                })
+                .unwrap();
+            assert_eq!(applied.punct_choice, setting);
+            let reloaded = SettingsCoordinator::load(path, caps).unwrap().snapshot();
+            assert_eq!(reloaded.punct_choice, setting);
+        }
     }
 }

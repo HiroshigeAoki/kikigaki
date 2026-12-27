@@ -85,6 +85,61 @@ async function checkPunctNotice(page, pendingHaas, remote = false) {
   assert.equal(await page.locator('#asrModelFooter').textContent(), remote ? '音声認識サーバー' : 'ReazonSpeech ja-en · Silero VAD');
 }
 
+async function checkAutostart(page, url) {
+  const results = {};
+  for (const scenario of ['normal', 'unchanged refocus', 'external change', 'stale reply']) {
+    await page.goto(url);
+    await page.waitForSelector('#autostartSwitch[aria-checked="true"]');
+    await page.evaluate((scenario) => {
+      const harness = window.__HARNESS__;
+      const latest = harness.fixture;
+      const publish = () => harness.emit({ kind: 'snapshot', ...structuredClone(latest) });
+      const externalChange = () => {
+        latest.autostart.enabled = true;
+        latest.revision++;
+        latest.settings.transcript_log = true;
+        latest.history = [];
+        publish();
+      };
+      harness.invoke = async (cmd, args) => {
+        if (cmd === 'set_launch_at_login') {
+          // A refocus that still sees "on" supersedes the toggle without an event.
+          if (scenario !== 'unchanged refocus') {
+            latest.autostart.enabled = args.enabled;
+            latest.revision++;
+          }
+          if (scenario === 'external change') {
+            publish();
+            externalChange();
+          }
+          await new Promise((resolve) => setTimeout(resolve, 0));
+          return;
+        }
+        if (cmd !== 'get_snapshot') throw new Error(cmd);
+        const reply = structuredClone(latest);
+        if (scenario === 'stale reply') externalChange();
+        return reply;
+      };
+    }, scenario);
+    await page.click('#autostartSwitch');
+    await page.waitForSelector('#autostartSwitch:not([aria-busy])');
+    results[scenario] = {
+      autostart: await page.getAttribute('#autostartSwitch', 'aria-checked'),
+      transcript: await page.getAttribute('#transcriptLogSwitch', 'aria-checked'),
+      history: await page.locator('#historyList .item').count(),
+    };
+    assert.equal(await page.getAttribute('#builtinReplaceDictSwitch', 'aria-checked'), 'true');
+    assert.equal(await page.locator('#scene-settings .inline-err').count(), 0, scenario);
+  }
+  assert.deepEqual(results, {
+    normal: { autostart: 'false', transcript: 'false', history: 5 },
+    'unchanged refocus': { autostart: 'true', transcript: 'false', history: 5 },
+    'external change': { autostart: 'true', transcript: 'true', history: 0 },
+    'stale reply': { autostart: 'true', transcript: 'true', history: 0 },
+  });
+  console.log('PASS: autostart toggle, unchanged refocus, external change and stale reply');
+}
+
 async function shoot(harnessFile) {
   const { chromium } = require(process.env.PLAYWRIGHT_CORE || 'playwright-core');
   const url = (q) => `file://${harnessFile}?chrome=0&${q}`;
@@ -99,6 +154,7 @@ async function shoot(harnessFile) {
   for (const scheme of ['light', 'dark']) {
     const ctx = await browser.newContext({ viewport: { width: 480, height: 640 }, colorScheme: scheme, locale: 'ja-JP', timezoneId: 'Asia/Tokyo' });
     const page = await ctx.newPage();
+    if (scheme === 'light') await checkAutostart(page, url('data=demo'));
     for (const name of names) {
       await page.goto(url(`data=${name}`));
       await page.waitForTimeout(150);

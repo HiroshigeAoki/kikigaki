@@ -2,6 +2,9 @@
 set -euo pipefail
 cd "$(dirname -- "$0")/.."
 
+echo "== macOS release script tests =="
+python3 scripts/test_release_mac.py
+
 echo "== Tauri command registration consistency =="
 python3 - <<'PY'
 import json
@@ -71,6 +74,13 @@ if command -v python3 >/dev/null 2>&1; then
   python3 scripts/term-loop/loop.py --self-test
 else
   echo "SKIP: python3 is unavailable; transcript term tool self-tests not run"
+fi
+
+echo "== Mac build script self-test =="
+if command -v python3 >/dev/null 2>&1; then
+  python3 scripts/test_mac_sync_build.py
+else
+  echo "SKIP: python3 is unavailable; Mac build script self-test not run"
 fi
 
 echo "== icon assets =="

@@ -17,7 +17,9 @@ use crate::sherpa::{build_recognizer_auto, build_vad, model_spec};
 const SAMPLE_RATE: usize = 16_000;
 const PREROLL_MS: usize = 1_000;
 const PREROLL_SAMPLES: usize = SAMPLE_RATE * PREROLL_MS / 1_000;
-const HISTORY_MARGIN_SAMPLES: usize = SAMPLE_RATE;
+/// `max_speech_s` only makes the detector stricter; it closes a segment at the next pause, however
+/// late. One minute (under 4 MB) keeps the onset of any segment that can realistically occur.
+const HISTORY_MARGIN_SAMPLES: usize = 60 * SAMPLE_RATE;
 
 /// One complete VAD speech segment and its start in the detector's sample stream.
 pub struct VadSegment {
@@ -358,8 +360,10 @@ pub fn run_local_worker(
     while let Ok(command) = cmds.recv() {
         match command {
             EngineCmd::Begin { gen } => {
+                // The previous End was lost, so neither buffer was drained.
                 if current.is_some() {
                     framer.reset();
+                    reset_or_rebuild(&mut vad, make_vad.as_mut())?;
                 }
                 current = Some(gen);
                 history.clear();
@@ -919,8 +923,10 @@ mod tests {
 
     #[test]
     fn preroll_is_clamped_to_history_base() {
-        let samples: Vec<f32> = (1..=40_000).map(|sample| sample as f32).collect();
         let mut history = AudioHistory::new(0.0);
+        let samples: Vec<f32> = (1..=history.max_samples + 8_000)
+            .map(|sample| sample as f32)
+            .collect();
         history.push(&samples);
         assert_eq!(history.base(), 8_000);
 
@@ -1409,5 +1415,45 @@ mod tests {
         );
         assert!(rebuild.0.contains("bad rebuilt VAD"), "{rebuild:?}");
         assert_eq!(rebuild.1, Some(VAD_MODEL_ID));
+    }
+
+    #[test]
+    fn begin_after_a_lost_end_resets_the_detector() {
+        let events = run(
+            20,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicUsize::new(0)),
+            [
+                EngineCmd::Begin { gen: 1 },
+                EngineCmd::Audio(vec![0.1; 512 * 19]),
+                // End { gen: 1 } was dropped by a full queue.
+                EngineCmd::Begin { gen: 2 },
+                EngineCmd::Audio(vec![0.2; 512]),
+                EngineCmd::End { gen: 2, pad_ms: 0 },
+            ],
+        );
+        assert_eq!(next_final(&events), (2, String::new(), true));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn segment_longer_than_max_speech_keeps_its_preroll() {
+        let history: Vec<f32> = (0..272_000).map(|sample| sample as f32).collect(); // 17 s
+        let segment = vec![-1.0; 250_000]; // 15.6 s, over the default 12 s
+        let captured = captured_segments(
+            OffsetVad {
+                pending: vec![VadSegment {
+                    start: 17_000,
+                    samples: segment.clone(),
+                }],
+                wait_for_reset: false,
+            },
+            [
+                EngineCmd::Begin { gen: 1 },
+                EngineCmd::Audio(history.clone()),
+            ],
+        );
+        assert_eq!(captured[0].len(), 16_000 + segment.len());
+        assert_eq!(&captured[0][..16_000], &history[1_000..17_000]);
     }
 }

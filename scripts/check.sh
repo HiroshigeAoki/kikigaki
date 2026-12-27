@@ -73,6 +73,13 @@ else
   echo "SKIP: python3 is unavailable; transcript term tool self-tests not run"
 fi
 
+echo "== Mac build script self-test =="
+if command -v python3 >/dev/null 2>&1; then
+  python3 scripts/test_mac_sync_build.py
+else
+  echo "SKIP: python3 is unavailable; Mac build script self-test not run"
+fi
+
 echo "== icon assets =="
 if command -v uv >/dev/null 2>&1; then
   uv run scripts/icons/make_icons.py --self-test

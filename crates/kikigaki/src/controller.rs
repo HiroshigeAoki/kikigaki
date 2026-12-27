@@ -1,6 +1,7 @@
 //! Tauri-free push-to-talk controller and its injected platform ports.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -15,7 +16,6 @@ use kikigaki_core::session::{Input, Output, Session, SessionConfig, State};
 use kikigaki_core::startup::StartupEvent;
 
 use crate::history::History;
-use crate::learned::Learned;
 use crate::settings::{SettingsCoordinator, SettingsPatch};
 use crate::status::{
     AutostartState, BootstrapError, DownloadProgress, OnboardingState, Status, UiError, UiSnapshot,
@@ -56,7 +56,9 @@ pub enum ControllerCmd {
         new_chord: Option<String>,
         reply: ReplyTx<crate::settings::SettingsSnapshot>,
     },
-    SetWindowFocused(bool),
+    /// Republishes settings so files changed while the user was away are noticed. Never used to
+    /// decide whether a hotkey press counts; `HotkeySender` does that when the press arrives.
+    SettingsFocused,
     RescanOnboarding,
     Quit,
 }
@@ -94,7 +96,6 @@ pub trait MicPort: Send {
 pub trait PostprocessFactory: Send {
     fn build(
         &self,
-        learned: std::sync::Arc<kikigaki_core::replace::Rules>,
         builtin_enabled: bool,
         load_punctuator: bool,
         waker: Option<Waker>,
@@ -151,6 +152,7 @@ pub struct ControllerClient {
 pub struct HotkeySender {
     tx: Sender<HotkeyEdge>,
     client: ControllerClient,
+    window_focused: Arc<AtomicBool>,
 }
 
 const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
@@ -194,7 +196,19 @@ impl ControllerClient {
 }
 
 impl HotkeySender {
+    pub fn set_window_focused(&self, focused: bool) {
+        self.window_focused.store(focused, Ordering::SeqCst);
+        if focused {
+            self.client.send(ControllerCmd::SettingsFocused);
+        }
+    }
+
     pub fn send(&self, edge: HotkeyEdge) {
+        // Focus can change again before the controller drains this edge. Always
+        // forward releases so gaining focus cannot strand a recording.
+        if matches!(edge, HotkeyEdge::Pressed(_)) && self.window_focused.load(Ordering::SeqCst) {
+            return;
+        }
         let _ = self.tx.send(edge);
         self.client.wake();
     }
@@ -240,6 +254,7 @@ pub fn client_channels() -> (
     let hotkey = HotkeySender {
         tx: hotkey_tx,
         client: client.clone(),
+        window_focused: Arc::new(AtomicBool::new(false)),
     };
     (client, rx, hotkey, hotkey_rx)
 }
@@ -424,6 +439,8 @@ fn run(
 }
 
 const PASTE_FAILED_NOTICE: &str = "文字を貼り付けられません";
+const LEARNED_RETIRED_NOTICE: &str = "learned.tomlの置換ルールは使われていません";
+const LEARNED_RETIRED_DETAIL: &str = "ルールをreplace.tomlへ移し、learned.tomlの名前を変えてからkikigakiを再起動してください。手順は設定リファレンス（docs/configuration.md）の「learned.tomlからの移行」にあります。";
 const PASTE_FAILED_DETAIL: &str =
     "システム設定 › プライバシーとセキュリティ › アクセシビリティ で kikigaki を許可してください";
 
@@ -444,12 +461,12 @@ struct Controller {
     paster: Box<dyn Paster>,
     clock: Box<dyn Clock>,
     history: History,
-    learned: Learned,
+    /// Set at startup while the retired learned-rules file still exists.
+    learned_notice: Option<crate::status::StatusText>,
     status: Status,
     onboarding: Option<OnboardingState>,
     bootstrap_error: Option<BootstrapError>,
     download_in_flight: bool,
-    window_focused: bool,
     capturing_hotkey: bool,
     last_snapshot: Option<UiSnapshot>,
     dirty: bool,
@@ -496,7 +513,6 @@ impl Controller {
         });
         let hotwords_enabled = settings.config().builtin_replace_dict;
         let standard_engine = settings.config().engine;
-        let learned_path = settings.config().learned_file.clone();
         let (onboarding, bootstrap_error, auto_start) = match bootstrap {
             BootstrapOutcome::ReadyToStart => {
                 tracing::info!(outcome = "ready_to_start", "bootstrap outcome applied");
@@ -515,16 +531,11 @@ impl Controller {
                 (None, Some(error), false)
             }
         };
-        let (learned, initial_status) = match Learned::load(learned_path.clone()) {
-            Ok(learned) => (learned, Status::Ok),
-            Err(_error) => {
-                tracing::warn!("failed to load learned rules");
-                (
-                    Learned::empty(learned_path),
-                    Status::Warning("学習済みの置き換えを読み込めませんでした".into()),
-                )
-            }
-        };
+        // Existence only: the file is never opened, written, renamed or deleted.
+        let learned_notice = settings.config().learned_file.exists().then(|| {
+            tracing::warn!("the retired learned-rules file exists; its rules are not applied");
+            crate::status::StatusText::new(LEARNED_RETIRED_NOTICE, LEARNED_RETIRED_DETAIL)
+        });
         let supervisor_factory = Arc::clone(&engine_factory);
         let supervisor =
             EngineSupervisor::new(Box::new(move || supervisor_factory.build(standard_engine)))
@@ -546,12 +557,11 @@ impl Controller {
             paster,
             clock,
             history: History::default(),
-            learned,
-            status: initial_status,
+            learned_notice,
+            status: Status::Ok,
             onboarding,
             bootstrap_error,
             download_in_flight: false,
-            window_focused: false,
             capturing_hotkey: false,
             last_snapshot: None,
             dirty: true,
@@ -647,7 +657,8 @@ impl Controller {
             } => {
                 self.end_hotkey_capture(key, new_chord, reply);
             }
-            ControllerCmd::SetWindowFocused(focused) => self.window_focused = focused,
+            // Marking the snapshot dirty above is the whole effect.
+            ControllerCmd::SettingsFocused => {}
             ControllerCmd::RescanOnboarding => {
                 let was_onboarding = self.onboarding.is_some();
                 let previous_download = self
@@ -745,7 +756,7 @@ impl Controller {
         if !pressed && self.active.is_none_or(|gen| !self.owners.contains(&gen)) {
             return;
         }
-        let Some(input) = hotkey_input(edge, self.window_focused, self.capturing_hotkey) else {
+        let Some(input) = hotkey_input(edge, self.capturing_hotkey) else {
             return;
         };
         self.dirty = true;
@@ -943,7 +954,6 @@ impl Controller {
                     if self.postprocess.is_none() {
                         let settings = self.settings.snapshot();
                         match self.postprocess_factory.build(
-                            self.learned.as_core_rules(),
                             settings.builtin_replace_dict,
                             !self.settings.config().engine_punctuates(
                                 self.standard_engine,
@@ -1314,10 +1324,16 @@ impl Controller {
         if self.status.message() == Some(PASTE_FAILED_NOTICE) {
             return self.status.clone();
         }
-        self.postprocess_degraded.as_ref().map_or_else(
-            || self.status.clone(),
-            |message| Status::Warning(message.clone().into()),
-        )
+        if let Some(message) = &self.postprocess_degraded {
+            return Status::Warning(message.clone().into());
+        }
+        match (&self.status, &self.learned_notice) {
+            // Only while idle, so the startup and recording states stay visible.
+            (Status::Ok, Some(notice)) if self.session.state() == State::Idle => {
+                Status::Warning(notice.clone())
+            }
+            _ => self.status.clone(),
+        }
     }
 
     fn sync_punct_load(&mut self) {
@@ -1367,9 +1383,9 @@ impl Controller {
     }
 }
 
-fn hotkey_input(edge: HotkeyEdge, window_focused: bool, capturing_hotkey: bool) -> Option<Input> {
+fn hotkey_input(edge: HotkeyEdge, capturing_hotkey: bool) -> Option<Input> {
     match edge {
-        HotkeyEdge::Pressed(_) if window_focused || capturing_hotkey => None,
+        HotkeyEdge::Pressed(_) if capturing_hotkey => None,
         HotkeyEdge::Pressed(_) => Some(Input::Pressed),
         HotkeyEdge::Released(_) => Some(Input::Released),
     }
@@ -1505,7 +1521,7 @@ mod tests {
             HotkeyEdge::Pressed(HotkeyKey::Standard),
             HotkeyEdge::Released(HotkeyKey::Standard),
         ] {
-            assert!(hotkey_input(edge, false, false).is_some());
+            assert!(hotkey_input(edge, false).is_some());
         }
     }
 
@@ -1821,7 +1837,6 @@ mod tests {
     impl PostprocessFactory for FakePostprocessFactory {
         fn build(
             &self,
-            learned: Arc<kikigaki_core::replace::Rules>,
             builtin_enabled: bool,
             load_punctuator: bool,
             waker: Option<Waker>,
@@ -1846,7 +1861,6 @@ mod tests {
                     kikigaki_core::postprocess::PostprocessSettings::default(),
                     Arc::clone(&self.builtin),
                     builtin_enabled,
-                    learned,
                 ),
                 waker,
             ))
@@ -2193,7 +2207,13 @@ mod tests {
 
     impl LifecycleHarness {
         fn new() -> Self {
+            Self::new_after(|_| {})
+        }
+
+        /// Runs `setup` on the config directory before the controller is constructed.
+        fn new_after(setup: impl FnOnce(&std::path::Path)) -> Self {
             let temp = tempfile::tempdir().unwrap();
+            setup(temp.path());
             let path = temp.path().join("config.toml");
             let replace_file = temp.path().join("replace.toml");
             std::fs::write(&replace_file, "").unwrap();
@@ -3010,17 +3030,19 @@ mod tests {
             use crate::settings::PunctSetting;
             let (mut h, _rx, model) = ready_with_mojicast(false);
             assert!(set_punct(&mut h, PunctSetting::On).punct_needs_download);
+            let (_, commands, hotkey, _) = client_channels();
             for installed in [true, false] {
-                h.controller
-                    .handle_command(ControllerCmd::SetWindowFocused(false));
+                hotkey.set_window_focused(false);
                 h.controller.publish_if_changed();
                 if installed {
                     std::fs::write(&model, "").unwrap();
                 } else {
                     std::fs::remove_file(&model).unwrap();
                 }
-                h.controller
-                    .handle_command(ControllerCmd::SetWindowFocused(true));
+                hotkey.set_window_focused(true);
+                for command in commands.try_iter() {
+                    h.controller.handle_command(command);
+                }
                 h.controller.publish_if_changed();
                 let snapshot = h.controller.last_snapshot.as_ref().unwrap();
                 assert_eq!(snapshot.status.local_punct, installed);
@@ -3230,16 +3252,144 @@ mod tests {
             assert!(rows(&h).is_empty());
         }
 
+        const RETIRED_TITLE: &str = "learned.tomlの置換ルールは使われていません";
+        const RETIRED_DETAIL: &str = "ルールをreplace.tomlへ移し、learned.tomlの名前を変えてからkikigakiを再起動してください。手順は設定リファレンス（docs/configuration.md）の「learned.tomlからの移行」にあります。";
+
         #[test]
-        fn standard_key_obeys_focus_and_capture_suppression() {
-            for focused in [false, true] {
-                let (mut h, _) = ready();
-                h.controller.window_focused = focused;
-                h.controller.capturing_hotkey = !focused;
-                edges(&mut h, [HotkeyEdge::Pressed(HotkeyKey::Standard)]);
-                assert!(h.controller.owners.is_empty());
-                assert_eq!(h.controller.session.state(), State::Idle);
+        fn leftover_learned_file_warns_after_ready_and_paste_without_being_applied() {
+            let contents = "[[rule]]\nfrom = [\"ハザー\"]\nto = \"発話\"\n";
+            let (mut h, rx) = boot_ready(LifecycleHarness::new_after(|dir| {
+                std::fs::write(dir.join("learned.toml"), contents).unwrap();
+            }));
+            let assert_notice = |h: &LifecycleHarness| {
+                let status = h.controller.snapshot().status;
+                assert_eq!(status.message.as_deref(), Some(RETIRED_TITLE));
+                assert_eq!(status.detail.as_deref(), Some(RETIRED_DETAIL));
+                assert_eq!(status.level, "warning");
+            };
+            assert_notice(&h);
+
+            utterance(&mut h, HotkeyKey::Standard);
+            finish(&mut h, &rx, EngineKind::Local, 1, "ハザー");
+
+            assert_eq!(*h.pastes.attempts.lock().unwrap(), ["ハザー"]);
+            assert_notice(&h);
+            assert_eq!(
+                std::fs::read(h._temp.path().join("learned.toml")).unwrap(),
+                contents.as_bytes()
+            );
+        }
+
+        #[test]
+        fn learned_file_notice_leaves_startup_and_recording_states_visible() {
+            let h = LifecycleHarness::new_after(|dir| {
+                std::fs::write(dir.join("learned.toml"), "").unwrap();
+            });
+            assert_eq!(h.controller.snapshot().status.message, None);
+
+            let (mut h, _rx) = boot_ready(h);
+            let message = |h: &LifecycleHarness| h.controller.snapshot().status.message;
+            assert_eq!(message(&h).as_deref(), Some(RETIRED_TITLE));
+            edges(&mut h, [HotkeyEdge::Pressed(HotkeyKey::Standard)]);
+            assert_eq!(h.controller.session.state(), State::Recording);
+            assert_eq!(message(&h), None);
+            edges(&mut h, [HotkeyEdge::Released(HotkeyKey::Standard)]);
+            assert_eq!(message(&h), None);
+        }
+
+        #[test]
+        fn no_learned_file_means_no_message_after_ready_and_paste() {
+            let (mut h, rx) = ready();
+            assert_eq!(h.controller.snapshot().status.message, None);
+            utterance(&mut h, HotkeyKey::Standard);
+            finish(&mut h, &rx, EngineKind::Local, 1, "text");
+            assert_eq!(h.controller.snapshot().status.message, None);
+            assert!(!h._temp.path().join("learned.toml").exists());
+        }
+
+        #[test]
+        fn failures_and_degraded_postprocess_outrank_the_learned_file_notice() {
+            // Unparseable content still counts: only existence is checked.
+            let (mut h, _) = boot_ready(LifecycleHarness::new_after(|dir| {
+                std::fs::write(dir.join("learned.toml"), [0xff, b'[']).unwrap();
+            }));
+            let message = |h: &LifecycleHarness| h.controller.snapshot().status.message;
+            assert_eq!(message(&h).as_deref(), Some(RETIRED_TITLE));
+
+            h.controller.postprocess_degraded = Some("raw postprocess".into());
+            assert_eq!(message(&h).as_deref(), Some("raw postprocess"));
+            h.controller.postprocess_degraded = None;
+            assert_eq!(message(&h).as_deref(), Some(RETIRED_TITLE));
+
+            h.disconnected(None);
+            let status = h.controller.snapshot().status;
+            assert_eq!(status.level, "error");
+            assert_eq!(status.detail.as_deref(), Some("engine failed"));
+        }
+
+        #[test]
+        fn focused_press_cannot_overtake_focus_behind_a_wake() {
+            let (mut h, _) = ready();
+            let (client, commands, hotkey, pending) = client_channels();
+            let window = hotkey.clone();
+            client.wake();
+            window.set_window_focused(true);
+            hotkey.send(HotkeyEdge::Pressed(HotkeyKey::Standard));
+
+            // The run loop drains all edges after just one command.
+            h.controller.handle_command(commands.try_recv().unwrap());
+            edges(&mut h, pending.try_iter());
+            assert_eq!(h.controller.session.state(), State::Idle);
+            assert!(h.controller.owners.is_empty());
+        }
+
+        #[test]
+        fn focused_press_is_suppressed_even_with_a_full_command_queue() {
+            let (mut h, _) = ready();
+            let (client, commands, hotkey, pending) = client_channels();
+            while client.tx.try_send(ControllerCmd::Wake).is_ok() {}
+            hotkey.set_window_focused(true);
+            hotkey.send(HotkeyEdge::Pressed(HotkeyKey::Standard));
+
+            for command in commands.try_iter() {
+                h.controller.handle_command(command);
             }
+            edges(&mut h, pending.try_iter());
+            assert_eq!(h.controller.session.state(), State::Idle);
+            assert!(h.controller.owners.is_empty());
+        }
+
+        #[test]
+        fn focused_press_stays_suppressed_after_focus_loss_before_processing() {
+            let (mut h, _) = ready();
+            let (_, commands, hotkey, pending) = client_channels();
+            hotkey.set_window_focused(true);
+            hotkey.send(HotkeyEdge::Pressed(HotkeyKey::Standard));
+            hotkey.set_window_focused(false);
+
+            for command in commands.try_iter() {
+                h.controller.handle_command(command);
+            }
+            edges(&mut h, pending.try_iter());
+            assert_eq!(h.controller.session.state(), State::Idle);
+
+            hotkey.send(HotkeyEdge::Pressed(HotkeyKey::Standard));
+            hotkey.set_window_focused(true);
+            edges(&mut h, pending.try_iter());
+            assert_eq!(h.controller.session.state(), State::Recording);
+
+            hotkey.send(HotkeyEdge::Released(HotkeyKey::Standard));
+            edges(&mut h, pending.try_iter());
+            assert_eq!(h.controller.session.state(), State::Finalizing);
+        }
+
+        #[test]
+        fn standard_key_obeys_capture_suppression() {
+            let (mut h, _) = ready();
+            h.controller.capturing_hotkey = true;
+            edges(&mut h, [HotkeyEdge::Pressed(HotkeyKey::Standard)]);
+            assert!(h.controller.owners.is_empty());
+            assert_eq!(h.controller.session.state(), State::Idle);
         }
 
         #[test]
@@ -4194,8 +4344,7 @@ mod tests {
             .hotkey
             .send(HotkeyEdge::Pressed(HotkeyKey::Standard));
         wait_snapshot(&harness, |snapshot| snapshot.status.state == "recording");
-        harness.client.send(ControllerCmd::SetWindowFocused(true));
-        thread::sleep(Duration::from_millis(30));
+        harness.hotkey.set_window_focused(true);
 
         harness
             .hotkey
@@ -4216,12 +4365,11 @@ mod tests {
         });
         let now = Instant::now();
         session.handle(Input::Engine(Event::Ready { sr: SAMPLE_RATE }), now);
-        let pressed = hotkey_input(HotkeyEdge::Pressed(HotkeyKey::Standard), false, false).unwrap();
+        let pressed = hotkey_input(HotkeyEdge::Pressed(HotkeyKey::Standard), false).unwrap();
         session.handle(pressed, now);
         assert_eq!(session.state(), State::Recording);
 
-        let released =
-            hotkey_input(HotkeyEdge::Released(HotkeyKey::Standard), false, true).unwrap();
+        let released = hotkey_input(HotkeyEdge::Released(HotkeyKey::Standard), true).unwrap();
         session.handle(released, now + Duration::from_millis(1));
         assert_eq!(session.state(), State::Finalizing);
         session.handle(
@@ -4837,12 +4985,16 @@ mod tests {
     #[test]
     fn window_focus_suppresses_the_hotkey() {
         let harness = ready_harness();
-        harness.client.send(ControllerCmd::SetWindowFocused(true));
-        thread::sleep(Duration::from_millis(50));
+        harness.hotkey.set_window_focused(true);
         harness
             .hotkey
             .send(HotkeyEdge::Pressed(HotkeyKey::Standard));
-        thread::sleep(Duration::from_millis(100));
+        // Wait for a full drain turn before checking for an unwanted mic start.
+        harness.client.wake();
+        harness
+            .client
+            .send_and_wait(|reply| ControllerCmd::ClearHistory { reply })
+            .unwrap();
         assert_eq!(latest(&harness).unwrap().status.state, "idle");
         assert_eq!(harness.mic.starts.load(Ordering::Relaxed), 0);
     }

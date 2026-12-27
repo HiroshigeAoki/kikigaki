@@ -1,6 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The tests also read t09.wav from the test WAV directory and print SKIPPED
+# (failing this script) without it. To recreate it:
+#   1. On a Mac with the Kyoko voice:
+#        say -v Kyoko -o t09.aiff "ドッカーでコンテナを動かす"
+#        afconvert -f WAVE -d LEI16@16000 -c 1 t09.aiff t09.wav
+#   2. Copy t09.wav to this machine, into an empty directory outside the
+#      repository (here /tmp/t09/raw).
+#   3. From the repository root, add 400 ms of silence at both ends (the default):
+#        python3 scripts/hotword-eval/pad-wavs.py --src /tmp/t09/raw --dst /tmp/t09/padded
+#   4. Copy /tmp/t09/padded/t09.wav to $KIKIGAKI_TEST_WAVS_DIR, which defaults to
+#      $KIKIGAKI_MODELS_DIR/reazonspeech-ja-en-2025-01-17/test_wavs.
+
 : "${SHERPA_ONNX_ARCHIVE_DIR:=$HOME/.cache/sherpa-onnx-archives}"
 : "${KIKIGAKI_MODELS_DIR:=$HOME/.cache/kikigaki/models}"
 export SHERPA_ONNX_ARCHIVE_DIR KIKIGAKI_MODELS_DIR

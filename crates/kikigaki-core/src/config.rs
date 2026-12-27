@@ -41,7 +41,8 @@ pub struct Config {
     pub punct: PunctConfig,
     /// Remote hayamimi engine settings.
     pub remote: RemoteConfig,
-    /// Hand-edited personal replacement rules, merged over `replace_file` with priority (§5).
+    /// Retired second dictionary: its rules are not read. The app only checks that the file
+    /// exists, to warn the user to move the rules into `replace_file`.
     pub learned_file: PathBuf,
 }
 
@@ -1208,6 +1209,15 @@ mod tests {
         assert!(warnings.iter().any(|w| w.contains("Whisper was removed")));
         let path = write(&temp, "hotkey = 3");
         assert!(Config::load_with_warnings(Some(&path)).is_err());
+    }
+
+    #[test]
+    fn retired_learned_file_key_is_still_known() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = write(&temp, "learned_file = \"/elsewhere/learned.toml\"\n");
+        let (cfg, warnings) = Config::load_with_warnings(Some(&path)).unwrap();
+        assert_eq!(cfg.learned_file, PathBuf::from("/elsewhere/learned.toml"));
+        assert!(warnings.is_empty());
     }
 
     #[test]

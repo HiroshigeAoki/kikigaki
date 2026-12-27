@@ -48,9 +48,9 @@ pub fn configured_hotword_arg(
 /// Materializes shared `hotwords.txt` and model-specific `<model-id>/bpe.vocab` under
 /// `models_dir/hotwords/`.
 ///
-/// This ports `make_bpe_vocab.py`: for `tokens.txt` line `i` (`<piece> <id>`), it emits
-/// `<piece>\t<-0.1*i>`. Score formatting matches the Python generator exactly, including the
-/// `i == 0` special case: Python always emits the literal `"0.0"`, never `"-0.0"`.
+/// Vocabulary format: for `tokens.txt` line `i` (`<piece> <id>`, counted from 0), it emits
+/// `<piece>\t<-0.1*i>` with the score to one decimal place. Index 0 is written as `"0.0"`,
+/// never `"-0.0"`.
 ///
 /// This is the byte-level BPE (bbpe) vocabulary synthesis used by the production path. The
 /// separate cjkchar-era per-character `tokens.txt` preflight from the evaluation tooling is
@@ -295,7 +295,7 @@ mod tests {
     }
 
     #[test]
-    fn fixture_matches_python_generator_byte_for_byte() {
+    fn vocabulary_matches_the_fixture_byte_for_byte() {
         let dir = fixture_models_dir();
         let setup =
             materialize_with_expected_sha(dir.path(), AsrModel::ReazonSpeech, &fixture_sha256())
@@ -308,7 +308,7 @@ mod tests {
     }
 
     #[test]
-    fn score_formatting_matches_python() {
+    fn scores_have_one_decimal_and_no_negative_zero() {
         let pieces = (0..=15).map(|index| format!("piece{index}"));
         let rendered = render_vocab(pieces).unwrap();
         let lines = std::str::from_utf8(&rendered)

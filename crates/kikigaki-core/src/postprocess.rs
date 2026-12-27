@@ -131,7 +131,6 @@ pub struct Pipeline {
     pub settings: PostprocessSettings,
     builtin: Arc<Rules>,
     builtin_enabled: bool,
-    learned: Arc<Rules>,
     effective: Arc<Rules>,
     effective_replace_generation: u64,
 }
@@ -153,7 +152,6 @@ impl Pipeline {
         settings: PostprocessSettings,
         builtin: Arc<Rules>,
         builtin_enabled: bool,
-        learned: Arc<Rules>,
     ) -> Self {
         let effective_replace_generation = replace.generation();
         let mut pipeline = Self {
@@ -162,18 +160,11 @@ impl Pipeline {
             settings,
             builtin,
             builtin_enabled,
-            learned,
             effective: Arc::new(Rules::default()),
             effective_replace_generation,
         };
         pipeline.rebuild_effective();
         pipeline
-    }
-
-    /// Replaces the learned overlay and immediately rebuilds the effective-rule cache.
-    pub fn set_learned(&mut self, learned: Arc<Rules>) {
-        self.learned = learned;
-        self.rebuild_effective();
     }
 
     /// Enables or disables the builtin dictionary and rebuilds only on change.
@@ -185,7 +176,7 @@ impl Pipeline {
         self.rebuild_effective();
     }
 
-    /// Rebuilds builtin, user-file, and learned rules.
+    /// Rebuilds builtin and user-file rules.
     ///
     /// Exact-source overrides across tiers, longest match otherwise.
     fn rebuild_effective(&mut self) {
@@ -195,8 +186,7 @@ impl Pipeline {
         } else {
             &empty
         };
-        let builtin_and_user = Rules::merge(builtin_or_empty, self.replace.rules());
-        self.effective = Arc::new(Rules::merge(&builtin_and_user, &self.learned));
+        self.effective = Arc::new(Rules::merge(builtin_or_empty, self.replace.rules()));
         self.effective_replace_generation = self.replace.generation();
     }
 
@@ -266,7 +256,6 @@ enum Work {
         msg: EngineMsg,
         settings: PostprocessSettings,
     },
-    ReloadRules(Arc<Rules>),
     SetBuiltinEnabled(bool),
     Shutdown,
 }
@@ -338,7 +327,6 @@ impl PostprocessWorker {
                         Work::Submit { .. } => {
                             tracing::warn!("post-processing worker received a non-final event");
                         }
-                        Work::ReloadRules(rules) => pipeline.set_learned(rules),
                         Work::SetBuiltinEnabled(enabled) => {
                             pipeline.set_builtin_enabled(enabled);
                         }
@@ -373,15 +361,6 @@ impl PostprocessWorker {
             .as_ref()
             .ok_or(SinkError::Closed)?
             .send(Work::Submit { gen, msg, settings })
-            .map_err(|_| SinkError::Closed)
-    }
-
-    /// Replaces the learned-rule overlay before subsequently queued finals.
-    pub fn reload_rules(&self, rules: Arc<Rules>) -> Result<(), SinkError> {
-        self.tx
-            .as_ref()
-            .ok_or(SinkError::Closed)?
-            .send(Work::ReloadRules(rules))
             .map_err(|_| SinkError::Closed)
     }
 
@@ -633,7 +612,6 @@ mod tests {
                 },
                 Arc::new(crate::replace::Rules::default()),
                 false,
-                Arc::new(crate::replace::Rules::default()),
             ),
         )
     }
@@ -674,7 +652,6 @@ mod tests {
             },
             Arc::new(Rules::default()),
             false,
-            Arc::new(Rules::default()),
         );
         assert_eq!(pipeline.run("ＡＢＣ､｡？?，．").text, "置換語,.");
     }
@@ -693,7 +670,6 @@ mod tests {
             },
             Arc::new(Rules::default()),
             false,
-            Arc::new(Rules::default()),
         );
         pipeline.run("他の確認事項を出してください あともすでに mac には");
         assert_eq!(
@@ -782,7 +758,6 @@ mod tests {
             },
             Arc::new(crate::replace::Rules::default()),
             false,
-            Arc::new(crate::replace::Rules::default()),
         );
 
         assert_eq!(pipeline.run("ＡＢＣｶﾀｶﾅ").text, "matched");
@@ -807,7 +782,6 @@ mod tests {
             },
             Arc::new(crate::replace::builtin_rules().unwrap()),
             true,
-            Arc::new(crate::replace::Rules::default()),
         );
 
         assert_eq!(pipeline.run("クバネティス").text, "Kubernetes");
@@ -826,7 +800,6 @@ mod tests {
             },
             Arc::new(crate::replace::builtin_rules().unwrap()),
             false,
-            Arc::new(crate::replace::Rules::default()),
         );
 
         assert_eq!(pipeline.run("クバネティス").text, "クバネティス");
@@ -846,26 +819,19 @@ mod tests {
             },
             Arc::new(crate::replace::builtin_rules().unwrap()),
             true,
-            Arc::new(crate::replace::Rules::default()),
         );
 
         assert_eq!(pipeline.run("クバネティス").text, "user Kubernetes");
     }
 
     #[test]
-    fn learned_wins_three_way_collision_after_toggle_and_user_hot_reload() {
+    fn user_rule_keeps_priority_after_toggle_and_hot_reload() {
         let source = "コリジョン";
         let (temp, replace) =
             replace_file(&format!("[[rule]]\nfrom = [\"{source}\"]\nto = \"user\"\n"));
         let builtin = Arc::new(
             crate::replace::Rules::parse(&format!(
                 "[[rule]]\nfrom = [\"{source}\"]\nto = \"builtin\"\n"
-            ))
-            .unwrap(),
-        );
-        let learned = Arc::new(
-            crate::replace::Rules::parse(&format!(
-                "[[rule]]\nfrom = [\"{source}\"]\nto = \"learned\"\n"
             ))
             .unwrap(),
         );
@@ -879,12 +845,13 @@ mod tests {
             },
             builtin,
             true,
-            learned,
         );
 
-        assert_eq!(pipeline.run(source).text, "learned");
+        assert_eq!(pipeline.run(source).text, "user");
         pipeline.set_builtin_enabled(false);
-        assert_eq!(pipeline.run(source).text, "learned");
+        assert_eq!(pipeline.run(source).text, "user");
+        pipeline.set_builtin_enabled(true);
+        assert_eq!(pipeline.run(source).text, "user");
 
         thread::sleep(Duration::from_millis(2));
         std::fs::write(
@@ -892,7 +859,7 @@ mod tests {
             format!("[[rule]]\nfrom = [\"{source}\"]\nto = \"user reloaded\"\n"),
         )
         .unwrap();
-        assert_eq!(pipeline.run(source).text, "learned");
+        assert_eq!(pipeline.run(source).text, "user reloaded");
     }
 
     #[test]
@@ -908,7 +875,6 @@ mod tests {
             },
             Arc::new(crate::replace::builtin_rules().unwrap()),
             true,
-            Arc::new(crate::replace::Rules::default()),
         );
         assert_eq!(pipeline.run("クバネティス").text, "Kubernetes");
 
@@ -935,7 +901,6 @@ mod tests {
             },
             Arc::new(crate::replace::builtin_rules().unwrap()),
             false,
-            Arc::new(crate::replace::Rules::default()),
         );
         let disabled_cache = Arc::clone(&pipeline.effective);
 
@@ -971,7 +936,6 @@ mod tests {
             },
             builtin,
             true,
-            Arc::new(crate::replace::Rules::default()),
         );
 
         // Sources differ, so tier priority does not apply; longest match wins.
@@ -995,7 +959,6 @@ mod tests {
             },
             Arc::new(crate::replace::Rules::default()),
             false,
-            Arc::new(crate::replace::Rules::default()),
         );
         assert_eq!(pipeline.run("raw").text, "replaced");
         assert_eq!(*seen.lock().unwrap(), ["replaced"]);
@@ -1128,17 +1091,7 @@ mod tests {
 
     #[test]
     fn effective_rules_are_cached_across_finals_and_rebuilt_only_after_reload() {
-        let (_temp, replace) = replace_file("[[rule]]\nfrom = [\"a\"]\nto = \"b\"\n");
-        let learned_rules: Vec<crate::replace::Rule> = (0..500)
-            .map(|i| crate::replace::Rule {
-                from: vec![format!("w{i}")],
-                to: format!("r{i}"),
-                whole_word: false,
-            })
-            .collect();
-        let learned = std::sync::Arc::new(
-            crate::replace::Rules::from_learned_checked(learned_rules).unwrap(),
-        );
+        let (temp, replace) = replace_file("[[rule]]\nfrom = [\"a\"]\nto = \"b\"\n");
         let mut pipeline = Pipeline::new(
             replace,
             Box::new(NoopPunctuator),
@@ -1149,7 +1102,6 @@ mod tests {
             },
             Arc::new(crate::replace::Rules::default()),
             false,
-            learned,
         );
         pipeline.run("a");
         let cached = std::sync::Arc::clone(&pipeline.effective);
@@ -1157,44 +1109,14 @@ mod tests {
             pipeline.run("a");
         }
         assert!(std::sync::Arc::ptr_eq(&cached, &pipeline.effective));
-        pipeline.set_learned(std::sync::Arc::new(crate::replace::Rules::default()));
+        thread::sleep(Duration::from_millis(2));
+        std::fs::write(
+            temp.path().join("replace.toml"),
+            "[[rule]]\nfrom = [\"a\"]\nto = \"reloaded\"\n",
+        )
+        .unwrap();
+        pipeline.run("a");
         assert!(!std::sync::Arc::ptr_eq(&cached, &pipeline.effective));
-    }
-
-    #[test]
-    fn reload_rules_replaces_learned_rules_and_takes_effect_on_the_next_final() {
-        let (_temp, mut pipeline) = pipeline(Box::new(NoopPunctuator), false);
-        pipeline.set_learned(std::sync::Arc::new(
-            crate::replace::Rules::parse("[[rule]]\nfrom = [\"x\"]\nto = \"y\"\n").unwrap(),
-        ));
-        let worker = PostprocessWorker::spawn(pipeline);
-        worker
-            .submit(
-                1,
-                final_msg(1, "x"),
-                PostprocessSettings {
-                    local_punct: true,
-                    ..PostprocessSettings::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(recv(&worker).text, "y");
-        worker
-            .reload_rules(std::sync::Arc::new(
-                crate::replace::Rules::parse("[[rule]]\nfrom = [\"x\"]\nto = \"z\"\n").unwrap(),
-            ))
-            .unwrap();
-        worker
-            .submit(
-                2,
-                final_msg(2, "x"),
-                PostprocessSettings {
-                    local_punct: true,
-                    ..PostprocessSettings::default()
-                },
-            )
-            .unwrap();
-        assert_eq!(recv(&worker).text, "z");
     }
 
     #[test]
@@ -1210,7 +1132,6 @@ mod tests {
             },
             Arc::new(crate::replace::builtin_rules().unwrap()),
             false,
-            Arc::new(crate::replace::Rules::default()),
         );
         let worker = PostprocessWorker::spawn(pipeline);
 
@@ -1259,14 +1180,13 @@ mod tests {
             seed.chars().cycle().take(100).collect()
         }
 
-        let rules = (0..2_000)
-            .map(|index| crate::replace::Rule {
-                from: vec![synthetic_source(index)],
-                to: format!("term{index}"),
-                whole_word: false,
+        let rules: String = (0..2_000)
+            .map(|index| {
+                let from = synthetic_source(index);
+                format!("[[rule]]\nfrom = [\"{from}\"]\nto = \"term{index}\"\n")
             })
             .collect();
-        let builtin = Arc::new(crate::replace::Rules::from_learned_checked(rules).unwrap());
+        let builtin = Arc::new(crate::replace::Rules::parse(&rules).unwrap());
         let corpus = [
             utterance(&format!(
                 "{}{}を使って音声認識を検証する。",
@@ -1294,7 +1214,6 @@ mod tests {
             },
             builtin,
             true,
-            Arc::new(crate::replace::Rules::default()),
         );
 
         let run_iterations = |pipeline: &mut Pipeline, iterations: usize| {

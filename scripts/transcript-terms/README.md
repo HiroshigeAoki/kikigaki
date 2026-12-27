@@ -6,10 +6,10 @@ approved user replacement rules. Run `python3 scripts/transcript-terms/terms.py
 
 Transcripts and generated files are private: keep them outside git.
 Replay output and candidates/terms files are as private as the transcripts. `mine` emits
-only tokens and counts; `suggest` sends only each candidate token to the explicitly
-provided OpenAI-compatible endpoint, never sentences. `summarize` prints only hit
-contexts, limited to ten characters on each side. Review tokens before sending
-them to any endpoint.
+each token with its count, first and last timestamps, kind and suggested term, never
+sentences. `suggest` sends only each candidate token to the explicitly provided
+OpenAI-compatible endpoint, never sentences. `summarize` prints counts and hit contexts,
+limited to ten characters on each side. Review tokens before sending them to any endpoint.
 
 Example workflow (all data paths below are outside the repository):
 

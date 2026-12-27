@@ -11,6 +11,10 @@ from pathlib import Path
 SHELLS = [path for path in (shutil.which("bash"), shutil.which("zsh")) if path]
 
 
+if not shutil.which("zsh"):
+    print("SKIP: zsh is unavailable; the remote command was tested under bash only")
+
+
 class MacSyncBuildTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -37,7 +41,7 @@ class MacSyncBuildTests(unittest.TestCase):
         path.write_text(f"#!/bin/sh\n{body}\n")
         path.chmod(0o700)
 
-    def build(self, shell, unlock=0, cargo=0, listing_status=0):
+    def build(self, shell, unlock=0, cargo=0, listing_status=0, identity="kikigaki", password=True):
         flags = "-fc" if shell.endswith("zsh") else "-c"
         self.executable(self.bin / "ssh",
                         f'HOME="{self.root}/home" exec "{shell}" {flags} "$2"')
@@ -46,14 +50,14 @@ class MacSyncBuildTests(unittest.TestCase):
   *) echo 'stub cargo build'; exit {cargo} ;;
 esac""")
         self.executable(self.remote_bin / "security", f"""case "$1" in
-  find-identity) echo '1) 0 "kikigaki"'; exit {listing_status} ;;
+  find-identity) echo '1) 0 "{identity}"'; exit {listing_status} ;;
   *) exit {unlock} ;;
 esac""")
+        secret = {"KIKIGAKI_KEYCHAIN_PASSWORD": "x"} if password else {}
         return subprocess.run(
             ["bash", str(self.scripts / "mac-sync-build.sh")],
             env={"PATH": f"{self.bin}:/usr/bin:/bin:{Path(shutil.which('git')).parent}",
-                 "HOME": str(self.root / "home"), "KIKIGAKI_MAC": "u@h",
-                 "KIKIGAKI_KEYCHAIN_PASSWORD": "x"},
+                 "HOME": str(self.root / "home"), "KIKIGAKI_MAC": "u@h", **secret},
             capture_output=True, text=True, timeout=30,
         )
 
@@ -84,6 +88,22 @@ esac""")
             with self.subTest(shell=shell):
                 result = self.build(shell, listing_status=141)
                 self.assertIn("signing with identity kikigaki", result.stdout)
+
+    def test_without_the_identity_the_build_is_adhoc_and_needs_no_password(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                result = self.build(shell, identity="other", password=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("signing with identity", result.stdout)
+                self.assertIn("stub cargo build", result.stdout)
+
+    def test_missing_password_stops_a_signed_build(self):
+        for shell in SHELLS:
+            with self.subTest(shell=shell):
+                result = self.build(shell, password=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("signing with identity", result.stdout)
+                self.assertNotIn("stub cargo build", result.stdout)
 
 
 if __name__ == "__main__":

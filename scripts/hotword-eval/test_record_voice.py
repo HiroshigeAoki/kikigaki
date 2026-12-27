@@ -228,6 +228,17 @@ print('max_volume: -3.0 dB', file=sys.stderr)
         with wave.open(str(self.out / "a1.wav")) as take:
             self.assertEqual(take.getnframes(), 16000)
 
+    def test_take_of_an_externally_killed_ffmpeg_is_rejected(self):
+        self.out.mkdir(mode=0o700)
+        (self.out / "a1.wav").write_bytes(b"earlier take")
+        self.start("", "lambda *_: (write(), signal.raise_signal(signal.SIGKILL))")
+        self.record_take()
+        before_retry = self.wait_for("スキップ...")
+        self.assertNotIn("[k]採用", before_retry)
+        os.write(self.fd, b"s")
+        self.finish()
+        self.assertEqual((self.out / "a1.wav").read_bytes(), b"earlier take")
+
     def test_killed_take_is_rejected_and_keeps_the_earlier_recording(self):
         self.out.mkdir(mode=0o700)
         (self.out / "a1.wav").write_bytes(b"earlier take")

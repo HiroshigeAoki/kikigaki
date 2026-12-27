@@ -110,7 +110,8 @@ record_one() {
       kill -KILL "$pid" 2>/dev/null || true
       killed=1
     fi
-    wait "$pid" 2>/dev/null || true
+    # 137 is a SIGKILL from elsewhere. Other failures stay allowed: ffmpeg exits 255 on SIGINT.
+    wait "$pid" 2>/dev/null || { [ "$?" -ne 137 ] || killed=1; }
     FFPID=""
     # A killed ffmpeg leaves a playable file with its end missing.
     if [ "$killed" -eq 1 ]; then rm -f "$tmp"; echo '  録音が途中で切れています — やり直します'; continue; fi

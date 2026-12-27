@@ -12,6 +12,7 @@ restores the onsets. Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import struct
 import sys
 import wave
@@ -19,6 +20,15 @@ from pathlib import Path
 
 
 def pad_dir(src: Path, dst: Path, pad_ms: int) -> int:
+    # The copies are voice recordings: new directories and files are owner-only.
+    previous = os.umask(0o077)
+    try:
+        return _pad_dir(src, dst, pad_ms)
+    finally:
+        os.umask(previous)
+
+
+def _pad_dir(src: Path, dst: Path, pad_ms: int) -> int:
     dst.mkdir(parents=True, exist_ok=True)
     pad = b"\x00\x00" * (16_000 * pad_ms // 1000)
     count = 0
@@ -54,11 +64,21 @@ def self_test() -> int:
             writer.setsampwidth(2)
             writer.setframerate(16_000)
             writer.writeframes(struct.pack("<4h", 100, -100, 100, -100))
-        pad_dir(src, dst, 100)
+        dst = Path(tmp) / "new" / "dst"
+        previous = os.umask(0o022)
+        try:
+            pad_dir(src, dst, 100)
+        finally:
+            restored = os.umask(previous)
+        assert restored == 0o022, f"umask left at {restored:o}"
+        for path, mode in ((dst.parent, 0o700), (dst, 0o700), (dst / "a.wav", 0o600)):
+            actual = path.stat().st_mode & 0o777
+            assert actual == mode, f"{path.name}: expected {mode:o}, got {actual:o}"
         with wave.open(str(dst / "a.wav")) as reader:
-            frames = reader.getnframes()
-        expected = 4 + 2 * (16_000 * 100 // 1000)
-        assert frames == expected, f"expected {expected} frames, got {frames}"
+            frames = reader.readframes(reader.getnframes())
+        silence = bytes(2 * (16_000 * 100 // 1000))
+        expected = silence + struct.pack("<4h", 100, -100, 100, -100) + silence
+        assert frames == expected, "expected silence, then the source frames, then silence"
     print("OK")
     return 0
 

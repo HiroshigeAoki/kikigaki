@@ -44,9 +44,10 @@ class ReleaseTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("fixture")
 
-        for tool in "awk bash cat cmp cp dirname find grep head ln mkdir mktemp rm rmdir tee tr wc".split():
+        for tool in "awk bash cat cmp cp dirname grep head ln mkdir mktemp rm rmdir tee tr wc".split():
             (self.bin / tool).symlink_to(shutil.which(tool))
         (self.bin / "python3").symlink_to(sys.executable)
+        self.stub("find", f'exec "{shutil.which("find")}" "$@"')
         if shasum := shutil.which("shasum"):
             (self.bin / "real-shasum").symlink_to(shasum)
         else:
@@ -59,6 +60,7 @@ class ReleaseTests(unittest.TestCase):
         self.stub("cargo", """
 case "$1 $2" in
   "tauri --version") echo 'tauri-cli 2.11.4' ;;
+  "install tauri-cli") echo install >> "$LOG" ;;
   "tauri build")
     echo "build ${CARGO_BUILD_TARGET:-native} $*" >> "$LOG"
     # Simulate Cargo's build.target default and Tauri's target override.
@@ -77,28 +79,30 @@ esac""")
         self.stub("file", """
 case "$2" in
   */Resources/*) echo 'ASCII text' ;;
-  *) echo Mach-O ;;
+  *.dylib) echo 'Mach-O 64-bit dynamically linked shared library arm64' ;;
+  *) echo 'Mach-O 64-bit executable arm64' ;;
 esac""")
         self.stub("lipo", """
 [[ $2 == -verify_arch && $3 == arm64 && -f $1 ]] || exit 93
 echo "lipo $1" >> "$LOG"
-[[ $1 != "$WRONG_SLICE" ]]""")
+[[ -z $WRONG_SLICE || $1 != *"$WRONG_SLICE" ]]""")
         self.stub("shasum", """
 case "$3" in
   */vendor/onnxruntime/*) echo 18e1f2535084522445927f21ccb4f903b093b47911045750e56b6ce2f2106d79 ;;
   *) if [[ $FAIL == checksum ]]; then exit 45; fi; exec real-shasum "$@" ;;
 esac""")
-        for tool in ("nm", "strings"):
-            self.stub(tool, "exit 0")
+        self.stub("nm", r"printf '0000000100000000 T _main\n                 U _malloc\n'")
+        self.stub("strings", r"""
+[[ $1 == -a && -f $2 ]] || exit 93
+printf '__TEXT\nkikigaki\n'""")
         self.stub("otool", r"""
+dep() { printf '\t%s (compatibility version 1.0.0, current version 1.0.0)\n' "$1"; }
 case "$1" in
-  -l) printf 'LC_BUILD_VERSION\nminos 13.0\n' ;;
+  -l) printf 'Load command 9\n      cmd LC_BUILD_VERSION\n  cmdsize 32\n platform 1\n    minos 13.0\n      sdk 14.2\n' ;;
   -L)
     echo "$2:"
-    printf '\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1319.0.0)\n'
-    if [[ $FAIL == library && $2 == "$APP/Contents/MacOS/kikigaki" ]]; then
-      printf '\t/opt/homebrew/lib/libunexpected.dylib (compatibility version 1.0.0, current version 1.0.0)\n'
-    fi ;;
+    if [[ $2 == *.dylib ]]; then dep @rpath/libonnxruntime.1.dylib; else dep @executable_path/../Frameworks/libonnxruntime.1.dylib; fi
+    dep /usr/lib/libSystem.B.dylib ;;
 esac""")
         self.stub("PlistBuddy", """
 case "$2" in
@@ -111,7 +115,7 @@ esac""")
 case "$1 $2" in
   "--verify --deep")
     [[ $3 == --strict && -d $4 ]] || exit 93
-    if [[ $4 != "$APP" ]]; then
+    if [[ $4 != */dmg-root/kikigaki.app ]]; then
       [[ $4 == "$(cat "$HOME/mount")/kikigaki.app" ]] || exit 93
       echo mounted-signature >> "$LOG"
       if [[ $FAIL == signature ]]; then exit 42; fi
@@ -134,6 +138,7 @@ case "$1" in
     [[ -s $last ]] || exit 93
     if [[ $FAIL == verify ]]; then exit 41; fi ;;
   attach)
+    [[ " $* " == *" -readonly "* ]] || exit 93
     while [[ $1 != -mountpoint ]]; do shift; done
     echo "$2" > "$HOME/mount"
     if [[ $FAIL == before-mount ]]; then
@@ -153,8 +158,10 @@ esac""")
 
     def stub(self, name, body):
         path = self.bin / name
+        # A test replaces or extends a stand-in through HOOK_<name>.
+        hook = 'eval "${HOOK_%s:-}"' % path.stem.replace("-", "_")
         # Bash 3.2 ignores a failing [[ ]] under set -e, so stub assertions exit explicitly.
-        path.write_text("#!/usr/bin/env bash\nset -eu\n" + body + "\n")
+        path.write_text(f"#!/usr/bin/env bash\nset -eu\n{hook}\n{body}\n")
         path.chmod(0o700)
 
     def release(self, **settings):
@@ -163,7 +170,7 @@ esac""")
         result = subprocess.run(
             ["bash", "scripts/release-mac.sh"], cwd=self.root,
             env=dict(PATH=str(self.bin), HOME=str(self.root), TMPDIR=str(self.tmp),
-                     APP=str(self.app), FINAL=str(self.dmg), LOG=str(log),
+                     BUILT_APP=str(self.app), FINAL=str(self.dmg), LOG=str(log),
                      FAIL="", WRONG_SLICE="", RACE="") | settings,
             capture_output=True, text=True,
         )
@@ -184,6 +191,198 @@ esac""")
     def assert_clean(self):
         self.assertEqual(list(self.out.iterdir()), [])
         self.assertEqual(list(self.tmp.iterdir()), [])
+
+    def staged(self, prefix):
+        return [e.split("/dmg-root/kikigaki.app/")[1] for e in self.events if e.startswith(prefix)]
+
+    def assert_rejected(self, cases):
+        """Each case is (label, expected stderr, environment, template change)."""
+        pristine = self.root / "pristine.app"
+        shutil.copytree(self.template, pristine)
+        for label, message, settings, change in cases:
+            shutil.rmtree(self.template)
+            shutil.copytree(pristine, self.template)
+            shutil.rmtree(self.app.parent, ignore_errors=True)
+            self.reset_output()
+            with self.subTest(label):
+                if change:
+                    change(self.template / "Contents")
+                result = self.release(**settings)
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assert_clean()
+
+    def test_build_and_signing_gates(self):
+        def hook(tool, condition, action):
+            return {f"HOOK_{tool}": f"if [[ {condition} ]]; then {action}; fi"}
+
+        def codesign(args, action):
+            return hook("codesign", f'"$1 $2" == "{args}"', action)
+
+        def cargo_version(output):
+            return hook("cargo", '"$1 $2" == "tauri --version"', f"{output}; exit 0")
+
+        listing = """echo '1) ABC "kikigaki"'"""
+        self.assert_rejected([(label, message, settings, None) for label, message, settings in (
+            ("no identity", "not found in keychain", {"HOOK_security": "exit 0"}),
+            ("two identities", "more than one", {"HOOK_security": f"{listing}; {listing}; exit 0"}),
+            ("identity listing fails", "find-identity failed", {"HOOK_security": f"{listing}; exit 1"}),
+            ("CLI version is not literal", "tauri-cli 2.11.4 is required", cargo_version("echo tauri-cli 2x11x4")),
+            ("CLI version fails", "tauri-cli 2.11.4 is required", cargo_version("echo tauri-cli 2.11.4; exit 1")),
+            ("no app", "kikigaki.app not found", hook("cargo", '"$1 $2" == "tauri build"', "exit 0")),
+            ("app signature", "", hook("codesign", '$1 == --verify && $4 == */dmg-root/*', "exit 42")),
+            ("no certificate leaf", "certificate leaf", codesign("-d -r-", "echo cdhash; exit 0")),
+            ("wrong Authority", "Authority is not exactly",
+             hook("codesign", "$1 == -dvv", "echo Authority=kikigaki2; exit 0")),
+            ("no runtime flag", "hardened runtime", codesign("-d -vvv", "echo 'flags=0x0(none)'; exit 0")),
+            ("codesign -vvv fails", "could not inspect signature",
+             codesign("-d -vvv", "echo 'flags=0x10000(runtime)'; exit 1")),
+            ("entitlements", "entitlements must both", codesign("-d --entitlements", "echo '<plist><dict/></plist>'; exit 0")),
+            ("vendor hash", "sha256 mismatch", hook("shasum", "$3 == */vendor/*", "echo bad; exit 0")),
+            ("ONNX bytes", "differs from the verified vendor copy",
+             hook("codesign", '$1 == --remove-signature && $2 == *ort-bundled*', 'echo changed >> "$2"')),
+            ("app not in image", "is missing inside", hook(
+                "hdiutil", "$1 == attach",
+                'while [[ $1 != -mountpoint ]]; do shift; done; echo "$2" > "$HOME/mount"; exit 0')),
+        )])
+
+    def test_version_mismatch(self):
+        (self.root / "crates/kikigaki/tauri.conf.json").write_text('{"version":"9"}')
+        result = self.release()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("tauri.conf.json version", result.stderr)
+        self.assert_clean()
+        (self.root / "Cargo.toml").write_text("[workspace.package]\n")
+        self.assertIn("could not read [workspace.package] version", self.release().stderr)
+
+    def test_old_entitlements_form(self):
+        result = self.release(HOOK_codesign='if [[ $* == "-d --entitlements - --xml"* ]]; then exit 1; fi')
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_mounted_directory_is_preserved(self):
+        (self.root / "sitecustomize.py").write_text("import os\nos.path.ismount = lambda path: True\n")
+        result = self.release(FAIL="before-mount", PYTHONPATH=str(self.root))
+        self.assertEqual(result.returncode, 43, result.stderr)
+        self.assertTrue(self.mount().is_dir())
+
+    def test_inspection_gates(self):
+        def only(tool, condition, action):
+            return {f"HOOK_{tool}": f"if [[ {condition} ]]; then {action}; fi"}
+
+        def otool(*lines):
+            body = "".join(f"echo '\t{line} (compatibility version 1.0.0)'; " for line in lines)
+            return only("otool", "$1 == -L && $2 == */MacOS/*", f'echo "$2:"; {body}exit 0')
+
+        def helper(contents):
+            (contents / "Frameworks/helper.dylib").write_text("fixture")
+
+        def model(contents):
+            (contents / "Resources/Models").mkdir()
+            (contents / "Resources/Models/x.bin").write_text("fixture")
+
+        rejected = "unexpected linked library"
+        no_otool = "no usable otool -L output"
+        cases = [
+            ("find", "failed to enumerate files", only("find", "$* != */Resources*", "exit 1"), None),
+            ("model find", "failed to enumerate bundled model", only("find", "$* == */Resources*", "exit 1"), None),
+            ("no Mach-O", "no Mach-O files", {"HOOK_file": "echo data; exit 0"}, None),
+            ("main missing", "expected Mach-O", {}, lambda c: (c / "MacOS/kikigaki").unlink()),
+            ("ORT missing", "expected Mach-O", {}, lambda c: (c / "Frameworks/libonnxruntime.dylib").unlink()),
+            ("nm fails", "nm failed", {"HOOK_nm": "echo T _main; exit 7"}, None),
+            ("strings fails", "strings failed", {"HOOK_strings": "echo x; exit 7"}, None),
+            ("strings silent", "strings printed nothing", {"HOOK_strings": "exit 0"}, None),
+            ("espeak in nm", "espeak_ symbol", {"HOOK_nm": "echo T _espeak_Synth; exit 0"}, None),
+            ("espeak in strings", "espeak_ symbol", {"HOOK_strings": "echo espeak_Initialize; exit 0"}, None),
+            ("espeak data", "espeak-ng-data", {"HOOK_strings": "echo /x/espeak-ng-data; exit 0"}, None),
+            ("otool fails", "otool -L failed", only("otool", "$1 == -L", 'echo "$2:"; exit 7'), None),
+            ("otool silent", no_otool, only("otool", "$1 == -L", "exit 0"), None),
+            ("otool header only", no_otool, otool(), None),
+            ("otool no header", no_otool, only("otool", "$1 == -L", "echo /usr/lib/libSystem.B.dylib; exit 0"), None),
+            ("dylib install name only", no_otool,
+             only("otool", "$1 == -L && $2 == *.dylib", 'echo "$2:"; echo /usr/lib/self.dylib; exit 0'), None),
+            *((lib, rejected, otool("/usr/lib/libSystem.B.dylib", lib), None) for lib in (
+                "/opt/homebrew/lib/libunexpected.dylib",
+                "/usr/lib/../../opt/homebrew/lib/libx.dylib",
+                "/System/Library/x y/..",
+                "@loader_path/../../../../tmp/libonnxruntime.dylib",
+                "@executable_path/../Frameworks/libonnxruntime.d/../../x.dylib",
+            )),
+            ("Mach-O under models", "under a models directory",
+             only("file", "$2 == */Models/*", "echo Mach-O; exit 0"), model),
+        ]
+        for name, action in (("silent", "exit 0"), ("cannot open", "echo \"cannot open (x)\"; exit 0"),
+                             ("cannot read", "echo \"cannot read (x)\"; exit 0"),
+                             ("unreadable", "echo regular file, no read permission; exit 0"),
+                             ("error", "echo ERROR: bad magic; exit 0"), ("fails", "echo data; exit 1")):
+            cases.append((f"file {name} for a helper", "could not classify",
+                          only("file", "$2 == */helper.dylib", action), helper))
+            cases.append((f"file {name} for a model", "could not classify",
+                          only("file", "$2 == */Models/*", action), model))
+        self.assert_rejected(cases)
+
+    def test_metadata_gates(self):
+        def plist(key, value):
+            return {"HOOK_PlistBuddy": f"if [[ $2 == *{key} ]]; then echo '{value}'; exit 0; fi"}
+
+        def minos(value):
+            body = f"printf 'cmd LC_BUILD_VERSION\\nminos {value}\\n'; exit 0"
+            return {"HOOK_otool": f"if [[ $1 == -l ]]; then {body}; fi"}
+
+        cases = [(f"{key}={value!r}", message, plist(key, value), None) for key, value, message in (
+            ("LSMinimumSystemVersion", "14.0", "LSMinimumSystemVersion is"),
+            ("CFBundleIdentifier", "x", "CFBundleIdentifier is"),
+            ("LSUIElement", "false", "LSUIElement is not true"),
+            ("NSMicrophoneUsageDescription", "", "NSMicrophoneUsageDescription is empty"),
+            ("CFBundleShortVersionString", "1.2.4", "CFBundleShortVersionString"),
+        )]
+        cases += [(f"minos {v}", "not minos 13.0", minos(v), None) for v in ("13.0.1", "13x0", "14.0", "")]
+
+        def directory(path):
+            path.unlink()
+            path.mkdir()
+            (path / "x").write_text("x")
+
+        def link(path):
+            path.unlink()
+            path.symlink_to(self.root / "Cargo.toml")
+
+        for name in ("NOTICE", "licenses/README", *(f"licenses/{lib}.LICENSE" for lib in (
+                "sherpa-onnx", "onnxruntime", "silero-vad", "hayamimi"))):
+            cases.append((f"no {name}", "notice/license file", {},
+                          lambda c, n=name: (c / "Resources" / n).unlink()))
+        for label, change in (("empty", lambda p: p.write_text("")), ("directory", directory), ("link", link)):
+            cases.append((f"{label} NOTICE", "notice/license file", {},
+                          lambda c, f=change: f(c / "Resources/NOTICE")))
+        self.assert_rejected(cases)
+
+    def test_bad_checksum_record(self):
+        other = "printf x > other; exec real-shasum -a 256 other"
+        for label, action in (("empty", "exit 0"), ("wrong digest", f"echo \"{'0' * 64}  ${{3}}\"; exit 0"),
+                              ("other file", f"{other}; exit 0")):
+            self.reset_output()
+            with self.subTest(label):
+                result = self.release(HOOK_shasum=f"if [[ $3 == *.dmg ]]; then {action}; fi")
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assert_clean()
+
+    def test_installed_cli_is_used(self):
+        result = self.release(HOOK_cargo='if [[ "$1 $2" == "tauri --version" && ! -e "$HOME/seen" ]]; '
+                                         'then : > "$HOME/seen"; exit 1; fi')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("install", self.events)
+
+    def test_rebuild_after_the_copy_does_not_change_the_release(self):
+        result = self.release(HOOK_codesign='if [[ "$1 $2" == "-d -vvv" ]]; then '
+                              'echo rebuilt > "$BUILT_APP/Contents/MacOS/kikigaki"; '
+                              'echo late > "$BUILT_APP/Contents/Frameworks/late.dylib"; fi')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.main.read_text(), "rebuilt\n")
+        self.assertEqual(self.dmg.read_bytes(), b"fixture")
+
+    def test_cdpath_is_ignored(self):
+        (self.root / "other/scripts").mkdir(parents=True)
+        result = self.release(CDPATH=str(self.root / "other"))
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_verify_failure(self):
         result = self.release(FAIL="verify")
@@ -248,7 +447,7 @@ esac""")
         self.assertEqual([x for x in source.splitlines() if x.lstrip().startswith("(")], [])
 
     def test_interrupted_publication_is_complete(self):
-        for name in ("SIGINT", "SIGTERM", "SIGHUP"):
+        for name in ("SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT", "SIGUSR1", "SIGALRM"):
             self.reset_output()
             with self.subTest(signal=name):
                 (self.root / "sitecustomize.py").write_text(f"""
@@ -298,6 +497,52 @@ os.link = replace_checksum
         self.assertFalse(self.dmg.exists())
         self.assertEqual(self.checksum.read_text(), "concurrent")
 
+    def test_replaced_checksum_is_never_unlinked(self):
+        # Replaced right after the first link, then the second link fails.
+        (self.root / "sitecustomize.py").write_text("""
+import os
+link = os.link
+def replace_checksum(source, dest):
+    if dest.endswith(".dmg"):
+        raise OSError("simulated link failure")
+    link(source, dest)
+    os.unlink(dest)
+    with open(dest, "w") as other:
+        other.write("concurrent")
+os.link = replace_checksum
+""")
+        result = self.release(PYTHONPATH=str(self.root))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.checksum.read_text(), "concurrent")
+        self.assertFalse(self.dmg.exists())
+
+    def test_lstat_failure_after_first_link(self):
+        # The destination cannot be inspected: success needs no inspection, and
+        # a rollback that cannot prove ownership leaves the file alone.
+        for fail_link in (False, True):
+            self.reset_output()
+            with self.subTest(fail_link=fail_link):
+                (self.root / "sitecustomize.py").write_text(f"""
+import os
+link, lstat = os.link, os.lstat
+def no_lstat(path, *args, **kwargs):
+    if str(path).startswith({str(self.out / "kikigaki-")!r}) and str(path).endswith(".sha256") and os.path.exists(path):
+        raise OSError("simulated lstat failure")
+    return lstat(path, *args, **kwargs)
+def maybe_link(source, dest):
+    if {fail_link} and dest.endswith(".dmg"):
+        raise OSError("simulated link failure")
+    link(source, dest)
+os.link, os.lstat = maybe_link, no_lstat
+""")
+                result = self.release(PYTHONPATH=str(self.root))
+                if fail_link:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(list(self.out.iterdir()), [self.checksum])
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertCountEqual(self.out.iterdir(), [self.dmg, self.checksum])
+
     def test_checksum_failure(self):
         result = self.release(FAIL="checksum")
         self.assertEqual(result.returncode, 45, result.stderr)
@@ -309,8 +554,8 @@ os.link = replace_checksum
         image = self.created()
         self.assertIn(self.out, image.parents)
         self.assertNotEqual(image, self.dmg)
-        self.assertCountEqual([e for e in self.events if e.startswith("lipo ")],
-                              [f"lipo {self.main}", f"lipo {self.ort}"])
+        self.assertCountEqual(self.staged("lipo "),
+                              ["Contents/MacOS/kikigaki", "Contents/Frameworks/libonnxruntime.dylib"])
         self.assertEqual(self.events[-5:], [
             f"create {image}", f"verify {image}",
             f"attach {image}", "mounted-signature", f"detach {self.mount()}",
@@ -318,6 +563,7 @@ os.link = replace_checksum
         build = next(e for e in self.events if e.startswith("build "))
         self.assertTrue(build.startswith("build native "), build)
         self.assertIn(" --target aarch64-apple-darwin ", build.split(" -- ")[0] + " ")
+        self.assertTrue(build.endswith(" -- --locked --no-default-features --features punct"), build)
         self.assertEqual(list(self.tmp.iterdir()), [])
         self.assertCountEqual(self.out.iterdir(), [self.dmg, self.checksum])
         self.assertEqual(self.dmg.read_bytes(), b"fixture")
@@ -334,8 +580,7 @@ os.link = replace_checksum
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.dmg.read_bytes(), b"fixture")
         self.assertEqual(stale_main.read_text(), "stale")
-        self.assertIn(f"lipo {self.main}", self.events)
-        self.assertIn(f"lipo {self.ort}", self.events)
+        self.assertIn("Contents/MacOS/kikigaki", self.staged("lipo "))
 
     def test_no_overwrite(self):
         for path in (self.dmg, self.checksum):
@@ -354,6 +599,7 @@ os.link = replace_checksum
         self.checksum.symlink_to(missing)
         result = self.release()
         self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any(e.startswith("create ") for e in self.events))
         self.assertEqual(self.checksum.readlink(), missing)
         self.assertFalse(missing.exists())
         self.assertFalse(self.dmg.exists())
@@ -380,23 +626,16 @@ os.link = replace_checksum
                 self.assertIn("aarch64-apple-darwin", result.stderr)
                 self.assert_clean()
 
-    def test_rejected_library(self):
-        result = self.release(FAIL="library")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(f"unexpected linked library in {self.main}: \t/opt/homebrew/lib/libunexpected.dylib",
-                      result.stderr)
-        self.assertFalse(any(e.startswith("create ") for e in self.events))
-        self.assert_clean()
-
     def test_missing_arm64_slice(self):
         extra = self.app / "Contents/Frameworks/extra helper.dylib"
         (self.template / "Contents/Frameworks" / extra.name).write_text("fixture")
-        for path in (self.main, self.ort, extra):
+        for app_path in (self.main, self.ort, extra):
+            path = str(app_path.relative_to(self.app))
             self.reset_output()
             with self.subTest(path=path):
-                result = self.release(WRONG_SLICE=str(path))
+                result = self.release(WRONG_SLICE=path)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertEqual(self.events[-1], f"lipo {path}")
+                self.assertEqual(self.staged("lipo ")[-1], path)
                 self.assert_clean()
 
 

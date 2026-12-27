@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 export LC_ALL=C
+unset CDPATH
+
+fail() {
+  echo "release-mac: $*" >&2
+  exit 1
+}
 
 ROOT=$(cd -- "$(dirname -- "$0")/.." && pwd)
 cd "$ROOT/crates/kikigaki"
@@ -44,7 +50,8 @@ elif [[ -f "$KEYCHAIN" ]]; then
 fi
 
 # Resolve exactly one matching certificate rather than substring-matching the keychain listing.
-IDENTITY_LINE=$(security find-identity -v -p codesigning | grep -F "\"$IDENTITY_NAME\"" || true)
+identities=$(security find-identity -v -p codesigning) || fail "security find-identity failed"
+IDENTITY_LINE=$(printf '%s\n' "$identities" | grep -F "\"$IDENTITY_NAME\"" || true)
 if [[ -z "$IDENTITY_LINE" ]]; then
   echo "release-mac: signing identity '$IDENTITY_NAME' not found in keychain (create it once via Keychain Access)" >&2
   exit 1
@@ -56,8 +63,13 @@ fi
 IDENTITY_SHA1=$(printf '%s\n' "$IDENTITY_LINE" | awk '{print $2}')
 SIGN_CFG="{\"bundle\":{\"macOS\":{\"signingIdentity\":\"$IDENTITY_SHA1\"}}}"
 
-if ! cargo tauri --version 2>/dev/null | grep -qx 'tauri-cli 2.11.4'; then
+has_pinned_tauri() {
+  local version
+  version=$(cargo tauri --version 2>/dev/null) && [[ "$version" == "tauri-cli 2.11.4" ]]
+}
+if ! has_pinned_tauri; then
   cargo install tauri-cli --version =2.11.4 --locked
+  has_pinned_tauri || fail "tauri-cli 2.11.4 is required, but 'cargo tauri --version' still reports something else"
 fi
 
 # `--bundles app` only: tauri's DMG bundler (a create-dmg fork) drives Finder through AppleScript to
@@ -115,6 +127,22 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Inspect and package a private copy: another build may rewrite the shared target directory.
+STAGE="$WORK_DIR/dmg-root"
+mkdir "$STAGE"
+cp -R "$APP" "$STAGE/"
+APP="$STAGE/${PRODUCT_NAME}.app"
+
+# Sets KIND. `file` can exit 0 with a diagnostic, which must not pass for "not Mach-O".
+classify() {
+  KIND=$(file -b "$1") || KIND=""
+  case "$KIND" in
+    "" | *"cannot open"* | *"cannot read"* | *"no read permission"* | ERROR*)
+      fail "'file' could not classify $1: $KIND"
+      ;;
+  esac
+}
+
 # Enumerate every regular file and classify it with `file`, not an executable-bit proxy.
 if ! find "$APP/Contents" -type f -print0 > "$WORK_DIR/all-files"; then
   echo "release-mac: failed to enumerate files under $APP/Contents" >&2
@@ -122,8 +150,8 @@ if ! find "$APP/Contents" -type f -print0 > "$WORK_DIR/all-files"; then
 fi
 MACHOS=()
 while IFS= read -r -d '' f; do
-  kind=$(file -b "$f") || { echo "release-mac: 'file' failed to classify $f" >&2; exit 1; }
-  if [[ "$kind" == *"Mach-O"* ]]; then
+  classify "$f"
+  if [[ "$KIND" == *"Mach-O"* ]]; then
     MACHOS+=("$f")
   fi
 done < "$WORK_DIR/all-files"
@@ -173,59 +201,71 @@ if ! cmp -s "$WORK_DIR/ort-vendor.dylib" "$WORK_DIR/ort-bundled.dylib"; then
 fi
 
 echo "== GPL symbol gate =="
+# Match with [[ ]]: Bash 3.2 reads a failed here-string under `if grep` as "not found".
 for macho in "${MACHOS[@]}"; do
-  nm_out=$(nm "$macho" 2>&1) || { echo "release-mac: nm failed on $macho: $nm_out" >&2; exit 1; }
-  strings_out=$(strings "$macho" 2>&1) || { echo "release-mac: strings failed on $macho: $strings_out" >&2; exit 1; }
-  if grep -q espeak_ <<<"$nm_out" || grep -q espeak_ <<<"$strings_out"; then
-    echo "release-mac: espeak_ symbol/string found in $macho" >&2
-    exit 1
+  # nm may print nothing for a stripped binary; strings never does.
+  nm_out=$(nm "$macho") || fail "nm failed on $macho"
+  strings_out=$(strings -a "$macho") || fail "strings failed on $macho"
+  [[ -n "$strings_out" ]] || fail "strings printed nothing for $macho"
+  if [[ "$nm_out" == *espeak_* || "$strings_out" == *espeak_* ]]; then
+    fail "espeak_ symbol/string found in $macho"
   fi
-  if grep -q espeak-ng-data <<<"$strings_out"; then
-    echo "release-mac: espeak-ng-data string found in $macho" >&2
-    exit 1
+  if [[ "$strings_out" == *espeak-ng-data* ]]; then
+    fail "espeak-ng-data string found in $macho"
   fi
 done
 
 echo "== Dynamic-library allowlist gate =="
 for macho in "${MACHOS[@]}"; do
-  kind=$(file -b "$macho") || { echo "release-mac: 'file' failed to classify $macho" >&2; exit 1; }
+  classify "$macho"
   skip_own_install_name=0
-  if [[ "$kind" == *"dynamically linked shared library"* ]]; then
+  if [[ "$KIND" == *"dynamically linked shared library"* ]]; then
     skip_own_install_name=1
   fi
-  otool_out=$(otool -L "$macho" 2>&1) || { echo "release-mac: otool -L failed on $macho: $otool_out" >&2; exit 1; }
-  while IFS= read -r line; do
-    if [[ "$line" == "$macho:" ]]; then
-      continue
-    fi
-    lib=$(awk '{print $1}' <<<"$line")
-    if [[ -z "$lib" ]]; then
-      continue
-    fi
-    if [[ $skip_own_install_name -eq 1 ]]; then
-      skip_own_install_name=0
-      continue
-    fi
-    case "$lib" in
-      /System/Library/* | /usr/lib/* | @rpath/libonnxruntime.* | @executable_path/../Frameworks/libonnxruntime.* | @loader_path/*libonnxruntime.*)
-        ;;
-      *)
-        echo "release-mac: unexpected linked library in $macho: $line" >&2
-        exit 1
-        ;;
-    esac
-  done <<<"$otool_out"
+  otool_out=$(otool -L "$macho") || fail "otool -L failed on $macho"
+  libraries=0
+  if [[ "$otool_out" == "$macho:"$'\n'* ]]; then
+    while IFS= read -r line; do
+      lib=${line#$'\t'}
+      lib=${lib% (compatibility version *}
+      if [[ -z "$lib" ]]; then
+        continue
+      fi
+      if [[ $skip_own_install_name -eq 1 ]]; then
+        skip_own_install_name=0
+        continue
+      fi
+      # The one allowed ".." is the step from MacOS/ to Frameworks/.
+      path=$lib
+      if [[ "$lib" == @executable_path/../Frameworks/libonnxruntime.* ]]; then
+        path=${lib#@executable_path/../}
+      fi
+      case "/$path/" in
+        */../*) fail "unexpected linked library in $macho: $line" ;;
+      esac
+      case "$lib" in
+        /System/Library/* | /usr/lib/* | @rpath/libonnxruntime.* | @executable_path/../Frameworks/libonnxruntime.* | @loader_path/*libonnxruntime.*)
+          libraries=$((libraries + 1))
+          ;;
+        *)
+          fail "unexpected linked library in $macho: $line"
+          ;;
+      esac
+    done <<<"${otool_out#*$'\n'}"
+  fi
+  # Counted after the loop, so a loop that never ran fails too.
+  [[ $libraries -gt 0 ]] || fail "no usable otool -L output for $macho"
 done
 
 echo "== No executable files under models/ =="
 if [[ -d "$APP/Contents/Resources" ]]; then
-  if ! find "$APP/Contents/Resources" -path '*/models/*' -type f -print0 > "$WORK_DIR/model-files"; then
+  if ! find "$APP/Contents/Resources" -ipath '*/models/*' -type f -print0 > "$WORK_DIR/model-files"; then
     echo "release-mac: failed to enumerate bundled model files" >&2
     exit 1
   fi
   while IFS= read -r -d '' f; do
-    kind=$(file -b "$f") || { echo "release-mac: 'file' failed to classify $f" >&2; exit 1; }
-    if [[ "$kind" == *"Mach-O"* ]]; then
+    classify "$f"
+    if [[ "$KIND" == *"Mach-O"* ]]; then
       echo "release-mac: executable Mach-O found under a models directory: $f" >&2
       exit 1
     fi
@@ -239,7 +279,9 @@ if [[ "$plist_min" != "13.0" ]]; then
   exit 1
 fi
 otool_load_commands=$(otool -l "$MAIN_EXE" 2>&1) || { echo "release-mac: otool -l failed: $otool_load_commands" >&2; exit 1; }
-if ! grep -A3 LC_BUILD_VERSION <<<"$otool_load_commands" | grep -q 'minos 13.0'; then
+minos=$(printf '%s\n' "$otool_load_commands" \
+  | awk '$1 == "cmd" { build = ($2 == "LC_BUILD_VERSION") } build && $1 == "minos" { print $2 }')
+if [[ "$minos" != "13.0" ]]; then
   echo "release-mac: main executable's LC_BUILD_VERSION is not minos 13.0" >&2
   exit 1
 fi
@@ -279,7 +321,8 @@ if ! grep -q '^Authority=kikigaki$' <<<"$codesign_details"; then
   exit 1
 fi
 # `codesign -d -vvv` reports the flags on the CodeDirectory line: `... flags=0x10000(runtime) ...`
-codesign_flags=$(codesign -d -vvv "$APP" 2>&1 | grep -oE 'flags=0x[0-9a-f]+\([^)]*\)' | head -n 1 || true)
+codesign_verbose=$(codesign -d -vvv "$APP" 2>&1) || fail "could not inspect signature: $codesign_verbose"
+codesign_flags=$(printf '%s\n' "$codesign_verbose" | grep -oE 'flags=0x[0-9a-f]+\([^)]*\)' | head -n 1 || true)
 if ! grep -q 'runtime' <<<"$codesign_flags"; then
   echo "release-mac: hardened runtime flag missing ($codesign_flags)" >&2
   exit 1
@@ -316,17 +359,14 @@ for required in \
   "$RESOURCES/licenses/silero-vad.LICENSE" \
   "$RESOURCES/licenses/hayamimi.LICENSE" \
   "$RESOURCES/licenses/README"; do
-  if [[ ! -s "$required" ]]; then
+  if [[ -L "$required" || ! -f "$required" || ! -s "$required" ]]; then
     echo "release-mac: required notice/license file missing or empty: $required" >&2
     exit 1
   fi
 done
 
 echo "== DMG =="
-STAGE="$WORK_DIR/dmg-root"
 TEMP_DMG="$WORK_DIR/$DMG_NAME"
-mkdir -p "$STAGE"
-cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 hdiutil create -quiet -volname "$PRODUCT_NAME" -srcfolder "$STAGE" -fs HFS+ -format UDZO "$TEMP_DMG"
 hdiutil verify -quiet "$TEMP_DMG"
@@ -348,6 +388,9 @@ MOUNT=""
 cd "$WORK_DIR"
 shasum -a 256 "$DMG_NAME" > "$DMG_NAME.sha256"
 cat "$DMG_NAME.sha256"
+# -c alone would accept a correct record of some other file.
+[[ $(cat "$DMG_NAME.sha256") == *"  $DMG_NAME" ]] || fail "checksum record does not name $DMG_NAME"
+shasum -a 256 -c "$DMG_NAME.sha256" || fail "checksum record does not match $DMG_NAME"
 cd "$ROOT"
 # Hard links create each name exclusively, even if a competing release passed preflight.
 # Publish the DMG last so its presence signals that the checksum is ready.
@@ -357,16 +400,17 @@ import signal
 import sys
 
 # An interruption between the two links would leave a checksum without its image.
-signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGHUP, signal.SIGINT, signal.SIGTERM})
+signal.pthread_sigmask(signal.SIG_BLOCK, signal.valid_signals())
 source, dest = sys.argv[1:]
 checksum = dest + ".sha256"
 try:
+    # Taken from the private file, so nothing that appears at the public name passes for ours.
+    ours = os.lstat(source + ".sha256")
     os.link(source + ".sha256", checksum)
-    published = os.lstat(checksum)
     try:
         os.link(source, dest)
     except OSError:
-        if os.path.samestat(published, os.lstat(checksum)):
+        if os.path.samestat(ours, os.lstat(checksum)):
             os.unlink(checksum)
         raise
 except FileExistsError as error:

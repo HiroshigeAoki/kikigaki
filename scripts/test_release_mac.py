@@ -230,7 +230,8 @@ esac""")
             ("CLI version is not literal", "tauri-cli 2.11.4 is required", cargo_version("echo tauri-cli 2x11x4")),
             ("CLI version fails", "tauri-cli 2.11.4 is required", cargo_version("echo tauri-cli 2.11.4; exit 1")),
             ("no app", "kikigaki.app not found", hook("cargo", '"$1 $2" == "tauri build"', "exit 0")),
-            ("app signature", "", hook("codesign", '$1 == --verify && $4 == */dmg-root/*', "exit 42")),
+            ("app signature", "staged signature rejected", hook(
+                "codesign", '$1 == --verify && $4 == */dmg-root/*', "echo staged signature rejected >&2; exit 42")),
             ("no certificate leaf", "certificate leaf", codesign("-d -r-", "echo cdhash; exit 0")),
             ("wrong Authority", "Authority is not exactly",
              hook("codesign", "$1 == -dvv", "echo Authority=kikigaki2; exit 0")),

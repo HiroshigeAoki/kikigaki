@@ -158,6 +158,8 @@ pub struct HotkeySender {
 const REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
 const PASTE_TIMEOUT: Duration = Duration::from_secs(3);
+/// A model load running longer than this counts as hung.
+const ENGINE_LOAD_LIMIT: Duration = Duration::from_secs(60);
 const MICROPHONE_PERMISSION_DENIED: &str = "マイクの使用が許可されていません";
 const MICROPHONE_PERMISSION_DETAIL: &str =
     "システム設定 › プライバシーとセキュリティ › マイク で kikigaki を許可してください";
@@ -428,18 +430,7 @@ fn run(
         controller.handle_startup_events(&mut outputs);
         controller.handle_engine_messages(&mut outputs);
         controller.handle_postprocess_events(&mut outputs);
-        // A reloading engine queues the audio; its wait for the final starts at Ready.
-        let engine_loading = controller
-            .supervisor
-            .as_ref()
-            .is_some_and(|supervisor| supervisor.phase() == EnginePhase::Starting);
-        if !engine_loading {
-            outputs.extend(
-                controller
-                    .session
-                    .handle(Input::Tick, controller.clock.now()),
-            );
-        }
+        controller.tick_session(&mut outputs);
         controller.execute_outputs(std::mem::take(&mut outputs));
         controller.publish_if_changed();
     }
@@ -475,6 +466,7 @@ struct Controller {
     bootstrap_error: Option<BootstrapError>,
     download_in_flight: bool,
     capturing_hotkey: bool,
+    engine_loading_since: Option<Instant>,
     last_snapshot: Option<UiSnapshot>,
     dirty: bool,
     revision: u64,
@@ -570,6 +562,7 @@ impl Controller {
             bootstrap_error,
             download_in_flight: false,
             capturing_hotkey: false,
+            engine_loading_since: None,
             last_snapshot: None,
             dirty: true,
             revision: 0,
@@ -825,6 +818,25 @@ impl Controller {
             self.session
                 .handle(Input::EngineDisconnected, self.clock.now()),
         );
+    }
+
+    /// Advances the session's timeout, except while the engine loads: it queues the audio and its
+    /// wait for the final starts at Ready.
+    fn tick_session(&mut self, outputs: &mut Vec<Output>) {
+        let now = self.clock.now();
+        let loading = self
+            .supervisor
+            .as_ref()
+            .is_some_and(|supervisor| supervisor.phase() == EnginePhase::Starting);
+        if loading {
+            let since = *self.engine_loading_since.get_or_insert(now);
+            if now.saturating_duration_since(since) < ENGINE_LOAD_LIMIT {
+                return;
+            }
+        } else {
+            self.engine_loading_since = None;
+        }
+        outputs.extend(self.session.handle(Input::Tick, now));
     }
 
     fn reconcile_hotwords(&mut self, outputs: &mut Vec<Output>) {
@@ -5312,6 +5324,44 @@ mod tests {
         );
         let snapshot = wait_snapshot(&harness, |snapshot| snapshot.bootstrap_error.is_some());
         assert_eq!(snapshot.bootstrap_error.unwrap().message, "bad config");
+    }
+
+    #[test]
+    fn a_hung_engine_load_does_not_hold_finalizing_forever() {
+        let mut h = LifecycleHarness::new();
+        h.boot(false);
+        h.engine(EngineKind::Local).send(EngineMsg::Ready);
+        h.turn();
+        let start = Instant::now();
+        h.controller.clock = Box::new(FakeClock(Some(start)));
+        let mut outputs = Vec::new();
+        for edge in [
+            HotkeyEdge::Pressed(HotkeyKey::Standard),
+            HotkeyEdge::Released(HotkeyKey::Standard),
+        ] {
+            h.controller.handle_hotkey_edge(edge, &mut outputs);
+            h.controller.execute_outputs(std::mem::take(&mut outputs));
+        }
+        h.engine(EngineKind::Local)
+            .plans
+            .lock()
+            .unwrap()
+            .push_back(FakeEngineBuild::Pending);
+        assert!(h.controller.supervisor.as_mut().unwrap().restart().unwrap());
+
+        for (elapsed, state) in [
+            (Duration::ZERO, State::Finalizing),
+            (
+                ENGINE_LOAD_LIMIT - Duration::from_secs(1),
+                State::Finalizing,
+            ),
+            (ENGINE_LOAD_LIMIT, State::Idle),
+        ] {
+            h.controller.clock = Box::new(FakeClock(Some(start + elapsed)));
+            h.controller.tick_session(&mut outputs);
+            h.controller.execute_outputs(std::mem::take(&mut outputs));
+            assert_eq!(h.controller.session.state(), state, "{elapsed:?}");
+        }
     }
 
     #[test]

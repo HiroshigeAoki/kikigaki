@@ -2,6 +2,9 @@
 set -euo pipefail
 cd "$(dirname -- "$0")/.."
 
+echo "== macOS release script tests =="
+python3 scripts/test_release_mac.py
+
 echo "== Tauri command registration consistency =="
 python3 - <<'PY'
 import json

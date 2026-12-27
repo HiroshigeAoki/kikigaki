@@ -478,6 +478,51 @@ mod tests {
     }
 
     #[test]
+    fn toml_11_inline_asr_with_trailing_comma_survives_settings_edits() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("config.toml");
+        let caps = Capabilities {
+            punct: true,
+            remote_engine: false,
+        };
+        let raw = format!(
+            "# keep\nmodels_dir = {:?}\nasr = {{ model = \"haas\", }} # choice\ntranscript_log = false\n",
+            temp.path().join("models")
+        );
+        std::fs::write(&path, &raw).unwrap();
+        assert_eq!(Config::load(Some(&path)).unwrap().asr.model, AsrModel::Haas);
+        let mut coordinator = SettingsCoordinator::load(path.clone(), caps).unwrap();
+        assert_eq!(coordinator.applied_asr_model(), AsrModel::Haas);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+
+        coordinator
+            .apply(SettingsPatch {
+                transcript_log: Some(true),
+                ..SettingsPatch::default()
+            })
+            .unwrap();
+        let patched = raw.replace("transcript_log = false", "transcript_log = true");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), patched);
+
+        coordinator
+            .apply(SettingsPatch {
+                asr_model: Some(AsrModel::ReazonSpeech),
+                ..SettingsPatch::default()
+            })
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            patched.replace("\"haas\"", "\"reazonspeech\"")
+        );
+        let config = Config::load(Some(&path)).unwrap();
+        assert_eq!(config.asr.model, AsrModel::ReazonSpeech);
+        assert!(config.transcript_log);
+        let reloaded = SettingsCoordinator::load(path, caps).unwrap();
+        assert_eq!(reloaded.applied_asr_model(), AsrModel::ReazonSpeech);
+        assert!(reloaded.snapshot().transcript_log);
+    }
+
+    #[test]
     fn asr_model_patch_uses_camel_case_json() {
         let patch: SettingsPatch = serde_json::from_str(r#"{"asrModel":"haas"}"#).unwrap();
         assert_eq!(patch.asr_model, Some(AsrModel::Haas));
